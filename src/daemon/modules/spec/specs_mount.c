@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <sys/sysmacros.h>
+#include <sys/syscall.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -1402,6 +1403,127 @@ static char *container_path_in_host(char *base_fs, char *container_path)
     return util_path_join(base_fs, container_path + 1); // +1 means strip prefix "/"
 }
 
+#define COPYUP_STAGING_TEMPLATE ".isulad-copyup-XXXXXX"
+
+static int create_copyup_staging(const char *copy_dst, char **staging)
+{
+    char *parent = NULL;
+    size_t len = 0;
+    int nret = 0;
+
+    parent = util_path_dir(copy_dst);
+    if (parent == NULL) {
+        ERROR("Failed to get parent dir of %s", copy_dst);
+        return -1;
+    }
+
+    len = strlen(parent) + strlen(COPYUP_STAGING_TEMPLATE) + 2;
+    *staging = util_common_calloc_s(len);
+    if (*staging == NULL) {
+        ERROR("Out of memory");
+        free(parent);
+        return -1;
+    }
+
+    nret = snprintf(*staging, len, "%s/%s", parent, COPYUP_STAGING_TEMPLATE);
+    free(parent);
+    if (nret < 0 || (size_t)nret >= len) {
+        ERROR("Path of staging dir is too long");
+        free(*staging);
+        *staging = NULL;
+        return -1;
+    }
+
+    if (mkdtemp(*staging) == NULL) {
+        SYSERROR("Failed to create staging dir %s", *staging);
+        free(*staging);
+        *staging = NULL;
+        return -1;
+    }
+
+    return 0;
+}
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+
+// move src_name into dst_fd atomically without replacing an existing entry. do not fall back to a
+// check-then-rename sequence: the check and the rename are not atomic, so an entry created
+// concurrently in the shared volume could be replaced. if renameat2(RENAME_NOREPLACE) is not
+// supported, fail the copy-up instead of racing with entries planted in the volume.
+static int rename_noreplace_at(int staging_fd, const char *name, int dst_fd)
+{
+#ifdef SYS_renameat2
+    return (int)syscall(SYS_renameat2, staging_fd, name, dst_fd, name, RENAME_NOREPLACE);
+#else
+    (void)staging_fd;
+    (void)dst_fd;
+    (void)name;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int commit_one_copyup_entry(int staging_fd, int dst_fd, const char *name)
+{
+    if (rename_noreplace_at(staging_fd, name, dst_fd) != 0) {
+        // an entry with the same name already exists in the volume, e.g. planted concurrently
+        // by a container sharing the volume. keep the existing entry and skip our own.
+        if (errno == EEXIST) {
+            WARN("Skip existing entry %s when copying data to volume", name);
+            return 0;
+        }
+        SYSERROR("Failed to move %s from staging to volume", name);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int commit_copyup_entries(const char *staging, int dst_fd)
+{
+    DIR *dir = NULL;
+    struct dirent *ent = NULL;
+    int staging_fd = -1;
+    int ret = 0;
+
+    staging_fd = open(staging, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (staging_fd < 0) {
+        SYSERROR("Failed to open staging dir %s", staging);
+        return -1;
+    }
+
+    dir = fdopendir(staging_fd);
+    if (dir == NULL) {
+        SYSERROR("Failed to open staging dir %s", staging);
+        close(staging_fd);
+        return -1;
+    }
+
+    // readdir() returns NULL both on end of directory and on error, clear errno immediately
+    // before each call and check it afterwards so a read failure is not silently treated as EOF.
+    errno = 0;
+    ent = readdir(dir);
+    while (ent != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            if (commit_one_copyup_entry(dirfd(dir), dst_fd, ent->d_name) != 0) {
+                ret = -1;
+                break;
+            }
+        }
+        errno = 0;
+        ent = readdir(dir);
+    }
+    if (ret == 0 && ent == NULL && errno != 0) {
+        SYSERROR("Failed to read staging dir %s", staging);
+        ret = -1;
+    }
+
+    closedir(dir);
+    return ret;
+}
+
 static bool have_nocopy(defs_mount *mnt)
 {
     size_t i = 0;
@@ -1419,9 +1541,11 @@ static int copy_data_to_volume(char *base_fs, defs_mount *mnt)
     char *copy_src = NULL;
     char *resolved_src = NULL;
     char *copy_dst = NULL;
+    char *staging = NULL;
     struct stat st;
     char **entries = NULL;
     size_t entry_num = 0;
+    int dst_fd = -1;
 
     if (base_fs == NULL || mnt == NULL) {
         ERROR("Invalid NULL param");
@@ -1466,9 +1590,49 @@ static int copy_data_to_volume(char *base_fs, defs_mount *mnt)
         goto out;
     }
 
-    ret = util_copy_dir_recursive(copy_dst, copy_src);
+    dst_fd = open(copy_dst, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dst_fd < 0) {
+        SYSERROR("Failed to open volume dir %s", copy_dst);
+        ret = -1;
+        goto out;
+    }
+
+    // copy into a private staging dir first, so that a container which shares the volume can not replace
+    // the entries being written with symlinks pointing to host paths. copy into the volume only after the
+    // whole tree has been copied successfully.
+    if (create_copyup_staging(copy_dst, &staging) != 0) {
+        ret = -1;
+        goto out;
+    }
+
+    ret = util_copy_dir_recursive(staging, copy_src);
+    if (ret != 0) {
+        ERROR("Failed to copy data into staging dir %s", staging);
+        goto out;
+    }
+
+    ret = util_copy_dir_meta_from_src(dst_fd, copy_src);
+    if (ret != 0) {
+        ERROR("Failed to copy dir metadata to volume %s", copy_dst);
+        goto out;
+    }
+
+    ret = commit_copyup_entries(staging, dst_fd);
+    if (ret != 0) {
+        ERROR("Failed to commit copied data to volume %s", copy_dst);
+        goto out;
+    }
 
 out:
+    if (staging != NULL) {
+        if (util_recursive_remove_path(staging) != 0) {
+            WARN("Failed to remove staging dir %s", staging);
+        }
+        free(staging);
+    }
+    if (dst_fd >= 0) {
+        close(dst_fd);
+    }
     util_free_array(entries);
     free(copy_src);
 

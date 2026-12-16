@@ -120,6 +120,10 @@ int util_list_all_entries(const char *directory, char ***out);
 //       2. If fifo or socket exist in source, this function will return failure.
 int util_copy_dir_recursive(char *copy_dst, char *copy_src);
 
+// copy directory metadata (owner, mode, time and xattrs) from src_dir to the directory referred by dst_fd.
+// the destination is operated by fd so that it can not be redirected by a symlink.
+int util_copy_dir_meta_from_src(int dst_fd, const char *src_dir);
+
 #ifdef ENABLE_USERNS_REMAP
 int set_file_owner_for_userns_remap(const char *filename, const char *userns_remap);
 #endif
