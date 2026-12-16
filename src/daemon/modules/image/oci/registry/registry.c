@@ -198,8 +198,8 @@ static int parse_manifest_schema2(pull_descriptor *desc)
     desc->config.digest = util_strdup_s(manifest->config->digest);
     desc->config.size = manifest->config->size;
 
-    if (manifest->layers_len > MAX_LAYER_NUM) {
-        ERROR("Invalid layer number %zu, maxium is %d", manifest->layers_len, MAX_LAYER_NUM);
+    if (manifest->layers_len == 0 || manifest->layers_len > MAX_LAYER_NUM) {
+        ERROR("Invalid layer number %zu, maxium is %d and it can't be 0", manifest->layers_len, MAX_LAYER_NUM);
         ret = -1;
         goto out;
     }
@@ -251,8 +251,8 @@ static int parse_manifest_ociv1(pull_descriptor *desc)
     desc->config.digest = util_strdup_s(manifest->config->digest);
     desc->config.size = manifest->config->size;
 
-    if (manifest->layers_len > MAX_LAYER_NUM) {
-        ERROR("Invalid layer number %zu, maxium is %d", manifest->layers_len, MAX_LAYER_NUM);
+    if (manifest->layers_len == 0 || manifest->layers_len > MAX_LAYER_NUM) {
+        ERROR("Invalid layer number %zu, maxium is %d and it can't be 0", manifest->layers_len, MAX_LAYER_NUM);
         ret = -1;
         goto out;
     }
@@ -1532,6 +1532,11 @@ static int fetch_all(pull_descriptor *desc)
 
     if (desc == NULL) {
         ERROR("Invalid NULL param");
+        return -1;
+    }
+
+    if (desc->layers_len == 0) {
+        ERROR("No layer found in manifest");
         return -1;
     }
 
