@@ -150,7 +150,9 @@ namespace {
 // TODO: we should change WebsocketChannel to common type
 void DoWriteToClient(SessionData *session, const void *data, size_t len, WebsocketChannel channel)
 {
-    auto *buf = static_cast<unsigned char *>(util_common_calloc_s(LWS_PRE + MAX_BUFFER_SIZE + 1));
+    // one extra byte for the NUL terminator: Wswrite() takes the message length with strlen(),
+    // so a message of exactly MAX_BUFFER_SIZE bytes must still be NUL terminated
+    auto *buf = static_cast<unsigned char *>(util_common_calloc_s(LWS_PRE + MAX_BUFFER_SIZE + 2));
     if (buf == nullptr) {
         ERROR("Out of memory");
         return;
@@ -164,6 +166,7 @@ void DoWriteToClient(SessionData *session, const void *data, size_t len, Websock
     buf[LWS_PRE] = static_cast<int>(channel);
 
     (void)memcpy(&buf[LWS_PRE + 1], const_cast<void *>(data), len);
+    buf[LWS_PRE + 1 + len] = '\0';
 
     // push back to message list
     if (session->PushMessage(buf) != 0) {
