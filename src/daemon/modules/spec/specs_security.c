@@ -335,6 +335,11 @@ static char *seccomp_trans_arch_for_docker(const char *arch)
         { "SCMP_ARCH_LOONGARCH64", "loong64" },
         { "SCMP_ARCH_ALL", "all" }
     };
+    // empty architecture strings and null pointers come from malformed profiles,
+    // let the callers skip them instead of crashing on strcmp(NULL)
+    if (arch == NULL) {
+        return NULL;
+    }
     for (i = 0; i < sizeof(arch_map) / sizeof(arch_map[0]); i++) {
         if (strcmp(arch, arch_map[i][0]) == 0) {
             return util_strdup_s(arch_map[i][1]);
@@ -349,8 +354,17 @@ static bool is_arch_in_seccomp(const docker_seccomp *seccomp, const char *arch)
     size_t i, j;
     char *arch_for_docker = NULL;
 
+    if (seccomp == NULL || arch == NULL) {
+        return false;
+    }
+
     for (i = 0; i < seccomp->arch_map_len; i++) {
         int nret = 0;
+        // a malformed profile may contain null archMap entries or null
+        // architecture strings: skip them, as the other arch_map consumers do
+        if (seccomp->arch_map[i] == NULL || seccomp->arch_map[i]->architecture == NULL) {
+            continue;
+        }
         arch_for_docker = seccomp_trans_arch_for_docker(seccomp->arch_map[i]->architecture);
         if (arch_for_docker == NULL) {
             return false;
@@ -361,6 +375,9 @@ static bool is_arch_in_seccomp(const docker_seccomp *seccomp, const char *arch)
             return true;
         }
         for (j = 0; j < seccomp->arch_map[i]->sub_architectures_len; j++) {
+            if (seccomp->arch_map[i]->sub_architectures[j] == NULL) {
+                continue;
+            }
             arch_for_docker = seccomp_trans_arch_for_docker(seccomp->arch_map[i]->sub_architectures[j]);
             if (arch_for_docker == NULL) {
                 return false;
@@ -529,6 +546,11 @@ static int dup_architectures_to_oci_spec(const char *seccomp_architecture, const
                 util_strdup_s(docker_seccomp_spec->arch_map[i]->architecture);
 
             for (j = 0; j < docker_seccomp_spec->arch_map[i]->sub_architectures_len; ++j) {
+                // skip null sub-architectures of malformed profiles instead of
+                // copying them into the oci spec where they would crash the runtime
+                if (docker_seccomp_spec->arch_map[i]->sub_architectures[j] == NULL) {
+                    continue;
+                }
                 oci_seccomp_spec->architectures[oci_seccomp_spec->architectures_len++] =
                     util_strdup_s(docker_seccomp_spec->arch_map[i]->sub_architectures[j]);
             }
