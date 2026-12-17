@@ -1653,7 +1653,7 @@ static int fetch_all(pull_descriptor *desc)
 
     if (ret != 0 && desc->errmsg != NULL) {
         ERROR("pull image %s failed: %s", desc->image_name, desc->errmsg);
-        isulad_try_set_error_message(desc->errmsg);
+        isulad_try_set_error_message("%s", desc->errmsg);
     }
 
     mutex_unlock(&g_shared->mutex);

@@ -1888,7 +1888,7 @@ static int create_resources_json_file(const char *workdir, const shim_client_cgr
 // show std error msg, always return -1.
 static int show_stderr(const char *err, const char *workdir)
 {
-    isulad_set_error_message(err);
+    isulad_set_error_message("%s", err);
     return -1;
 }
 
