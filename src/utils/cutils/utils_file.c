@@ -2133,6 +2133,151 @@ out:
     return ret;
 }
 
+static int copy_xattrs_to_fd(int dst_fd, const char *copy_src)
+{
+    ssize_t xattrs_len = 0;
+    char *xattrs = NULL;
+    char *key = NULL;
+    int ret = 0;
+
+    xattrs_len = llistxattr(copy_src, NULL, 0);
+    if (xattrs_len < 0) {
+        if (errno == ENOTSUP) {
+            SYSDEBUG("ignore copy xattrs of %s", copy_src);
+            return 0;
+        }
+        SYSERROR("failed to get xattrs length of %s", copy_src);
+        return -1;
+    }
+
+    if (xattrs_len == 0) {
+        return 0;
+    }
+
+    xattrs = util_common_calloc_s(xattrs_len);
+    if (xattrs == NULL) {
+        ERROR("out of memory");
+        return -1;
+    }
+
+    if (llistxattr(copy_src, xattrs, xattrs_len) < 0) {
+        if (errno == ENOTSUP) {
+            SYSDEBUG("ignore copy xattrs of %s", copy_src);
+            goto out;
+        }
+        SYSERROR("failed to list xattrs of %s", copy_src);
+        ret = -1;
+        goto out;
+    }
+
+    for (key = xattrs; key < xattrs + xattrs_len; key += strlen(key) + 1) {
+        char *value = NULL;
+        ssize_t size = 0;
+
+        if (*key == '\0') {
+            break;
+        }
+
+        size = lgetxattr(copy_src, key, NULL, 0);
+        if (size < 0) {
+            if (errno == ENOTSUP) {
+                continue;
+            }
+            SYSERROR("failed to get xattr %s of %s", key, copy_src);
+            ret = -1;
+            goto out;
+        }
+        if (size == 0) {
+            continue;
+        }
+
+        value = util_common_calloc_s(size);
+        if (value == NULL) {
+            ERROR("out of memory");
+            ret = -1;
+            goto out;
+        }
+
+        if (lgetxattr(copy_src, key, value, size) < 0) {
+            if (errno != ENOTSUP) {
+                SYSERROR("failed to get xattr %s of %s", key, copy_src);
+                ret = -1;
+            }
+            free(value);
+            if (ret != 0) {
+                goto out;
+            }
+            continue;
+        }
+
+        if (fsetxattr(dst_fd, key, value, size, 0) != 0) {
+            if (errno != ENOTSUP) {
+                SYSERROR("failed to set xattr %s of fd %d", key, dst_fd);
+                free(value);
+                ret = -1;
+                goto out;
+            }
+        }
+        free(value);
+    }
+
+out:
+    free(xattrs);
+    return ret;
+}
+
+int util_copy_dir_meta_from_src(int dst_fd, const char *src_dir)
+{
+    struct stat src_stat = { 0 };
+    struct stat dst_stat = { 0 };
+    struct timespec tm[2];
+    int saved_errno = 0;
+
+    if (dst_fd < 0 || src_dir == NULL) {
+        ERROR("Invalid NULL param");
+        return -1;
+    }
+
+    if (lstat(src_dir, &src_stat) != 0) {
+        SYSERROR("lstat %s failed", src_dir);
+        return -1;
+    }
+    if (!S_ISDIR(src_stat.st_mode)) {
+        ERROR("copy source %s is not directory", src_dir);
+        return -1;
+    }
+
+    if (fstat(dst_fd, &dst_stat) != 0) {
+        SYSERROR("fstat %d failed", dst_fd);
+        return -1;
+    }
+
+    if (fchown(dst_fd, src_stat.st_uid, src_stat.st_gid) != 0) {
+        saved_errno = errno;
+        if (!(saved_errno == EPERM && src_stat.st_uid == dst_stat.st_uid && src_stat.st_gid == dst_stat.st_gid)) {
+            errno = saved_errno;
+            SYSERROR("fchown %d failed", dst_fd);
+            return -1;
+        }
+    }
+
+    if (fchmod(dst_fd, src_stat.st_mode) != 0) {
+        SYSERROR("fchmod %d failed", dst_fd);
+        return -1;
+    }
+
+    tm[0].tv_sec = src_stat.st_atime;
+    tm[0].tv_nsec = 0;
+    tm[1].tv_sec = src_stat.st_mtime;
+    tm[1].tv_nsec = 0;
+    if (futimens(dst_fd, tm) != 0) {
+        SYSERROR("futimens %d failed", dst_fd);
+        return -1;
+    }
+
+    return copy_xattrs_to_fd(dst_fd, src_dir);
+}
+
 #ifdef ENABLE_USERNS_REMAP
 int set_file_owner_for_userns_remap(const char *filename, const char *userns_remap)
 {
