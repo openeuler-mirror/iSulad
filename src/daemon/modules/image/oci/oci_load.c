@@ -14,6 +14,7 @@
 *******************************************************************************/
 #include "oci_load.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <isula_libutils/image_manifest_items.h>
@@ -24,6 +25,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -47,6 +49,7 @@
 
 #define MANIFEST_BIG_DATA_KEY "manifest"
 #define OCI_SCHEMA_VERSION 2
+#define LOAD_UNPACK_MAX_DEPTH 64
 
 static image_manifest_items_element **load_manifest(const char *fname, size_t *length)
 {
@@ -1087,6 +1090,108 @@ out:
     return ret == 0 ? util_strdup_s(tmp_dir) : NULL;
 }
 
+/*
+ * Recursively check the unpacked directory tree using dirfd-relative operations:
+ * only plain files and sub-directories are allowed. Symlinks are rejected
+ * because the manifest/config/layer paths are later opened by the parent
+ * process following symlinks, which would allow a malicious image tarball to
+ * make the daemon import arbitrary host files as image layers. Other special
+ * file types (fifo, socket, device) are rejected as well since they are never
+ * valid in a docker-save tarball and would make the later by-path reads block
+ * or misbehave. This is only done for the top level load tree: symlinks
+ * inside image layers are legitimate and are unpacked by graphdrivers.
+ */
+static int check_unpack_tree(int dirfd, int depth);
+
+static int check_unpack_entry(int dirfd, const char *name, int depth)
+{
+    struct stat stbuf;
+    int subfd;
+
+    if (fstatat(dirfd, name, &stbuf, AT_SYMLINK_NOFOLLOW) != 0) {
+        SYSERROR("Failed to stat unpacked entry %s", name);
+        return -1;
+    }
+
+    if (S_ISLNK(stbuf.st_mode)) {
+        ERROR("Unpacked entry %s is a symlink, which is not allowed in image tarball", name);
+        return -1;
+    }
+
+    if (S_ISDIR(stbuf.st_mode)) {
+        subfd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (subfd < 0) {
+            SYSERROR("Failed to open unpacked subdirectory %s", name);
+            return -1;
+        }
+        return check_unpack_tree(subfd, depth + 1);
+    }
+
+    if (!S_ISREG(stbuf.st_mode)) {
+        ERROR("Unpacked entry %s is not a regular file or directory, which is not allowed in image tarball", name);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int check_unpack_tree(int dirfd, int depth)
+{
+    struct dirent *ent = NULL;
+    DIR *dir = NULL;
+    int ret = 0;
+
+    if (depth > LOAD_UNPACK_MAX_DEPTH) {
+        ERROR("Unpacked tree too deep, max depth is %d", LOAD_UNPACK_MAX_DEPTH);
+        // dirfd is owned by this function: it must be closed on every early return
+        // before fdopendir() takes the ownership
+        close(dirfd);
+        return -1;
+    }
+
+    dir = fdopendir(dirfd);
+    if (dir == NULL) {
+        SYSERROR("Failed to open directory fd %d", dirfd);
+        close(dirfd);
+        return -1;
+    }
+
+    errno = 0;
+    ent = readdir(dir);
+    while (ent != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0 &&
+            (ret = check_unpack_entry(dirfd, ent->d_name, depth)) != 0) {
+            break;
+        }
+        errno = 0;
+        ent = readdir(dir);
+    }
+
+    // readdir() returned NULL before the end of the directory: a read error occurred
+    if (ret == 0 && ent == NULL && errno != 0) {
+        SYSERROR("Failed to read unpacked directory fd %d", dirfd);
+        ret = -1;
+    }
+
+    if (closedir(dir) != 0) {
+        SYSERROR("Failed to close directory fd %d", dirfd);
+    }
+    return ret;
+}
+
+static int oci_load_check_unpack_tree(const char *dstdir)
+{
+    int dirfd = -1;
+
+    dirfd = open(dstdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) {
+        SYSERROR("Failed to open unpacked directory %s", dstdir);
+        return -1;
+    }
+
+    return check_unpack_tree(dirfd, 0);
+}
+
 int oci_do_load(const im_load_request *request)
 {
     int ret = 0;
@@ -1133,6 +1238,16 @@ int oci_do_load(const im_load_request *request)
     if (archive_unpack(&reader, dstdir, &options, root_dir, &err) != 0) {
         ERROR("Failed to unpack to %s: %s", dstdir, err);
         isulad_try_set_error_message("Failed to unpack to %s: %s", dstdir, err);
+        ret = -1;
+        goto out;
+    }
+
+    // reject symlink/special entries in the unpacked top-level tree, so the
+    // later by-path reads of manifest/config/layer cannot follow symlinks
+    // out of the load directory or get stuck on special files
+    if (oci_load_check_unpack_tree(dstdir) != 0) {
+        ERROR("Failed to validate unpacked tree of %s", dstdir);
+        isulad_try_set_error_message("Invalid image tarball: failed to validate unpacked tree");
         ret = -1;
         goto out;
     }
