@@ -1007,8 +1007,11 @@ static int unpack_init_response(const struct parsed_http_message *message, void 
 
     ret = check_err(resp->err_code, resp->err_message);
     if (ret != 0) {
-        isulad_set_error_message(resp->err_message);
-        ERROR("init response error massge (%d)%s", resp->err_code, resp->err_message);
+        if (resp->err_message != NULL) {
+            isulad_set_error_message("%s", resp->err_message);
+        }
+        ERROR("init response error massge (%d)%s", resp->err_code,
+              resp->err_message != NULL ? resp->err_message : "no error message");
         goto out;
     }
 
@@ -1386,9 +1389,12 @@ static int unpack_event_pre_create_response(const struct parsed_http_message *me
 
     ret = check_err(resp->err_code, resp->err_message);
     if (ret) {
-        isulad_set_error_message(resp->err_message);
+        if (resp->err_message != NULL) {
+            isulad_set_error_message("%s", resp->err_message);
+        }
         ret = -1;
-        ERROR("pre-create response error massge (%d)%s", resp->err_code, resp->err_message);
+        ERROR("pre-create response error massge (%d)%s", resp->err_code,
+              resp->err_message != NULL ? resp->err_message : "no error message");
         goto out;
     }
 
@@ -1578,8 +1584,11 @@ static int unpack_event_pre_start_response(const struct parsed_http_message *mes
 
     ret = check_err(resp->err_code, resp->err_message);
     if (ret != 0) {
-        isulad_set_error_message(resp->err_message);
-        ERROR("pre-start response error massge (%d)%s", resp->err_code, resp->err_message);
+        if (resp->err_message != NULL) {
+            isulad_set_error_message("%s", resp->err_message);
+        }
+        ERROR("pre-start response error massge (%d)%s", resp->err_code,
+              resp->err_message != NULL ? resp->err_message : "no error message");
         goto out;
     }
 
@@ -1676,8 +1685,11 @@ static int unpack_event_post_stop_response(const struct parsed_http_message *mes
 
     ret = check_err(resp->err_code, resp->err_message);
     if (ret != 0) {
-        isulad_set_error_message(resp->err_message);
-        ERROR("post-stop response error massge (%d)%s", resp->err_code, resp->err_message);
+        if (resp->err_message != NULL) {
+            isulad_set_error_message("%s", resp->err_message);
+        }
+        ERROR("post-stop response error massge (%d)%s", resp->err_code,
+              resp->err_message != NULL ? resp->err_message : "no error message");
         goto out;
     }
 
@@ -1775,8 +1787,11 @@ static int unpack_event_post_remove_response(const struct parsed_http_message *m
 
     ret = check_err(resp->err_code, resp->err_message);
     if (ret != 0) {
-        isulad_set_error_message(resp->err_message);
-        ERROR("post-remove response error massge (%d)%s", resp->err_code, resp->err_message);
+        if (resp->err_message != NULL) {
+            isulad_set_error_message("%s", resp->err_message);
+        }
+        ERROR("post-remove response error massge (%d)%s", resp->err_code,
+              resp->err_message != NULL ? resp->err_message : "no error message");
         goto out;
     }
 
