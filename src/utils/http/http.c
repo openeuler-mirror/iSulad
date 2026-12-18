@@ -16,9 +16,12 @@
 #include <curl/curl.h>
 #include <sys/stat.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <arpa/inet.h>
 
 #include "buffer.h"
 #include "isula_libutils/log.h"
@@ -321,6 +324,261 @@ static void curl_getinfo_on_condition(long *response_code, CURL *curl_handle, ch
     curl_easy_getinfo(curl_handle, CURLINFO_REDIRECT_URL, tmp);
 }
 
+// parse the digits of an explicit ":port" part of an url,
+// return -1 when the port is missing or malformed
+static int get_url_port(const char *port_start, long *port)
+{
+    char *end = NULL;
+    long val = 0;
+
+    errno = 0;
+    val = strtol(port_start, &end, 10);
+    if (errno != 0 || val <= 0 || val > 65535 ||
+        (*end != '\0' && *end != '/' && *end != '?' && *end != '#')) {
+        return -1;
+    }
+    *port = val;
+    return 0;
+}
+
+// parse "scheme://host[:port]/..." into host, https flag and the effective
+// port (the explicit port, or the scheme default when absent),
+// return -1 if the url is not a valid http/https url
+static int get_url_host_and_scheme(const char *url, char *host, size_t host_len, bool *is_https, long *port)
+{
+    const char *authority = NULL;
+    const char *host_start = NULL;
+    const char *p = NULL;
+    size_t host_len_needed = 0;
+
+    if (url == NULL || host == NULL || is_https == NULL || port == NULL) {
+        return -1;
+    }
+
+    if (strncmp(url, "https://", strlen("https://")) == 0) {
+        *is_https = true;
+        *port = 443;
+        authority = url + strlen("https://");
+    } else if (strncmp(url, "http://", strlen("http://")) == 0) {
+        *is_https = false;
+        *port = 80;
+        authority = url + strlen("http://");
+    } else {
+        ERROR("Unsupported url scheme: %s", url);
+        return -1;
+    }
+
+    host_start = authority;
+    if (*host_start == '[') {
+        // an IPv6 literal: the host ends at the closing ']' so the ':'
+        // separators inside the brackets are not mistaken for the port
+        // separator; keep the brackets in the host so is_same_origin()
+        // compares the full literal, e.g. "[::1]"
+        p = strchr(host_start, ']');
+        if (p == NULL || p == host_start + 1) {
+            // no closing ']' or empty brackets: fail closed so the url is
+            // treated as cross-origin and the credentials are stripped
+            ERROR("Invalid IPv6 url: %s", url);
+            return -1;
+        }
+        host_len_needed = (size_t)(p - host_start) + 1;
+        if (host_len_needed >= host_len) {
+            ERROR("Invalid host in url: %s", url);
+            return -1;
+        }
+        (void)memcpy(host, host_start, host_len_needed);
+        host[host_len_needed] = '\0';
+        p++;
+    } else {
+        p = authority;
+        while (*p != '\0' && *p != ':' && *p != '/' && *p != '?' && *p != '#') {
+            p++;
+        }
+        host_len_needed = (size_t)(p - host_start);
+        if (host_len_needed == 0 || host_len_needed >= host_len) {
+            ERROR("Invalid host in url: %s", url);
+            return -1;
+        }
+        (void)memcpy(host, host_start, host_len_needed);
+        host[host_len_needed] = '\0';
+    }
+
+    if (*p == ':' && get_url_port(p + 1, port) != 0) {
+        ERROR("Invalid port in url: %s", url);
+        return -1;
+    }
+
+    return 0;
+}
+
+// credentials of the first request must not be replayed to another origin.
+// Keep them only while the target host name matches exactly, the effective
+// port stays the same and the protocol stays the same, same as curl's fix
+// for CVE-2022-27776. Subdomains are NOT trusted: per the OCI Distribution
+// Specification the Authorization header must not cross a host boundary
+// unless it has been explicitly configured, so redirecting to a subdomain
+// of the original host strips the credentials too.
+// compare two host strings: a bracketed IPv6 literal is parsed and compared
+// as a binary address (one address has multiple valid textual notations,
+// e.g. "[::1]" and "[0:0:0:0:0:0:0:1]", and libcurl may normalize the
+// notation across a redirect), host names case-insensitively. Returns false
+// when the hosts differ or either literal cannot be parsed: be conservative
+// and treat the url pair as cross-origin so the credentials are stripped.
+static bool parse_ipv6_host(const char *host, struct in6_addr *addr)
+{
+    char ip[INET6_ADDRSTRLEN] = { 0 };
+    size_t len = strlen(host);
+
+    if (len < 3 || host[0] != '[' || host[len - 1] != ']') {
+        return false;
+    }
+
+    // Remove the enclosing brackets.
+    len -= 2;
+    if (len >= sizeof(ip)) {
+        return false;
+    }
+
+    (void)memcpy(ip, host + 1, len);
+    ip[len] = '\0';
+
+    return inet_pton(AF_INET6, ip, addr) == 1;
+}
+
+static bool is_same_host(const char *from_host, const char *to_host)
+{
+    struct in6_addr from_addr = { 0 };
+    struct in6_addr to_addr = { 0 };
+
+    if (from_host == NULL || to_host == NULL) {
+        return false;
+    }
+
+    if (from_host[0] == '[' || to_host[0] == '[') {
+        // a bracketed literal never equals a plain host name, and an
+        // unparseable or scoped (zone id) literal is treated as
+        // cross-origin: be conservative and strip the credentials
+        if (!parse_ipv6_host(from_host, &from_addr) ||
+            !parse_ipv6_host(to_host, &to_addr)) {
+            return false;
+        }
+
+        return IN6_ARE_ADDR_EQUAL(&from_addr, &to_addr);
+    }
+
+    return strcasecmp(from_host, to_host) == 0;
+}
+
+static bool is_same_origin(const char *from_url, const char *to_url)
+{
+    char from_host[256] = { 0 };
+    char to_host[256] = { 0 };
+    bool from_https = false;
+    bool to_https = false;
+    long from_port = 0;
+    long to_port = 0;
+
+    if (get_url_host_and_scheme(from_url, from_host, sizeof(from_host), &from_https, &from_port) != 0 ||
+        get_url_host_and_scheme(to_url, to_host, sizeof(to_host), &to_https, &to_port) != 0) {
+        // unparseable url: be conservative and treat it as cross-origin
+        return false;
+    }
+
+    if (!is_same_host(from_host, to_host)) {
+        // a different host, including a subdomain of the original
+        // host, is a different origin
+        return false;
+    }
+    if (from_port != to_port) {
+        // a different effective port is a different origin
+        return false;
+    }
+    if (from_https != to_https) {
+        // the protocol must stay the same: a https -> http downgrade would
+        // leak the credentials over plaintext, and curl's fix for
+        // CVE-2022-27776 requires the protocol to match as well
+        return false;
+    }
+
+    return true;
+}
+
+// the headers that carry credentials and must not be replayed to another
+// origin: same list as curl's fix for CVE-2022-27776 (Authorization and
+// Cookie, case-insensitive, followed by ':')
+static bool is_sensitive_header(const char *header)
+{
+    if (header == NULL) {
+        return false;
+    }
+    return strncasecmp(header, "Authorization:", strlen("Authorization:")) == 0 ||
+           strncasecmp(header, "Cookie:", strlen("Cookie:")) == 0;
+}
+
+// build a shallow copy of options whose credentials are dropped:
+// with_header_auth/authorization cleared and sensitive "Authorization:" /
+// "Cookie:" entries removed from custom_headers. All strings stay owned by
+// the caller's options.
+static struct http_get_options *strip_authorization_options(const struct http_get_options *options)
+{
+    struct http_get_options *stripped = NULL;
+    char **headers = NULL;
+    size_t count = 0;
+    size_t kept = 0;
+    size_t i;
+
+    stripped = util_common_calloc_s(sizeof(struct http_get_options));
+    if (stripped == NULL) {
+        ERROR("Out of memory");
+        return NULL;
+    }
+    *stripped = *options;
+
+    stripped->with_header_auth = 0;
+    stripped->authorization = NULL;
+
+    if (options->custom_headers == NULL) {
+        stripped->custom_headers = NULL;
+        return stripped;
+    }
+
+    for (i = 0; options->custom_headers[i] != NULL; i++) {
+        if (!is_sensitive_header(options->custom_headers[i])) {
+            count++;
+        }
+    }
+    if (count == 0) {
+        stripped->custom_headers = NULL;
+        return stripped;
+    }
+
+    headers = util_common_calloc_s((count + 1) * sizeof(char *));
+    if (headers == NULL) {
+        ERROR("Out of memory");
+        free(stripped);
+        return NULL;
+    }
+    for (i = 0; options->custom_headers[i] != NULL; i++) {
+        if (!is_sensitive_header(options->custom_headers[i])) {
+            headers[kept++] = options->custom_headers[i];
+        }
+    }
+    stripped->custom_headers = headers;
+
+    return stripped;
+}
+
+// free a copy made by strip_authorization_options; strings inside
+// custom_headers are owned by the caller's options and are not freed here
+static void free_stripped_options(struct http_get_options *stripped)
+{
+    if (stripped == NULL) {
+        return;
+    }
+    free(stripped->custom_headers);
+    free(stripped);
+}
+
 static int ensure_path_file(char **rpath, void *output, bool resume, FILE **pagefile, size_t *fsize)
 {
     const char *mode = "w+";
@@ -495,9 +753,10 @@ int http_request(const char *url, struct http_get_options *options, long *respon
         if (options->resume) {
             curl_easy_setopt(curl_handle, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)fsize);
         }
-        if (options->with_head == 0) {
-            curl_easy_setopt(curl_handle, CURLOPT_FOLLOWLOCATION, 1L);
-        }
+        // do not let libcurl follow redirects automatically: CURLOPT_HTTPHEADER
+        // entries are replayed to the redirect target by libcurl, which leaks the
+        // credentials to another origin. Redirects are handled manually below so
+        // the credentials can be dropped when crossing the origin.
         curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, pagefile);
         curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, fwrite_file);
     } else {
@@ -517,7 +776,8 @@ int http_request(const char *url, struct http_get_options *options, long *respon
     }
 
 out:
-    free(replaced_url);
+    // replaced_url must outlive the redirect handling below: it is passed to
+    // is_same_origin() and the WARN log, so it can only be freed at the end
     close_file(pagefile);
     free_rpath(rpath);
 
@@ -526,15 +786,43 @@ out:
     curl_slist_free_all(chunk);
 
     if (redir_url) {
+        struct http_get_options *redirect_options = options;
+        struct http_get_options *stripped_options = NULL;
+
         buffer_empty_on_condition(options);
 
-        if (http_request(redir_url, options, response_code, recursive_len + 1)) {
+        // never replay the credentials to another origin
+        if (!is_same_origin(replaced_url, redir_url)) {
+            WARN("Redirect from %s to %s crosses the origin, drop the credentials", replaced_url, redir_url);
+            stripped_options = strip_authorization_options(options);
+            if (stripped_options == NULL) {
+                ERROR("Out of memory, abort the cross origin redirect to %s", redir_url);
+                ret = -1;
+                free(redir_url);
+                goto out_free;
+            }
+            redirect_options = stripped_options;
+        }
+
+        if (http_request(redir_url, redirect_options, response_code, recursive_len + 1)) {
             ERROR("Failed to get http request\n");
             ret = -1;
         }
+
+        if (stripped_options != NULL && options->errmsg == NULL) {
+            // the recursive call may have stored a new error message in the
+            // shallow copy: move it back so the caller still sees it and
+            // the string is not leaked by free_stripped_options
+            options->errmsg = stripped_options->errmsg;
+            options->errcode = stripped_options->errcode;
+            stripped_options->errmsg = NULL;
+        }
+        free_stripped_options(stripped_options);
         free(redir_url);
     }
 
+out_free:
+    free(replaced_url);
     return ret;
 }
 
