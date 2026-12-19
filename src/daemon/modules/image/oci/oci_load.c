@@ -61,6 +61,11 @@ static image_manifest_items_element **load_manifest(const char *fname, size_t *l
         return NULL;
     }
 
+    if (util_check_json_depth_file(fname) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", fname);
+        goto out;
+    }
+
     tmp_items = image_manifest_items_container_parse_file(fname, NULL, &err);
     if (tmp_items == NULL) {
         ERROR("Parse manifest %s err:%s", fname, err);
@@ -83,6 +88,11 @@ static oci_image_spec *load_image_config(const char *fname)
     parser_error err = NULL;
 
     if (fname == NULL) {
+        return NULL;
+    }
+
+    if (util_check_json_depth_file(fname) != 0) {
+        ERROR("Invalid image config file %s, unreadable or json nested too deep", fname);
         return NULL;
     }
 

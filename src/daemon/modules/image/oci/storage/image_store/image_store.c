@@ -3176,6 +3176,12 @@ static int with_valid_converted_config(const char *path, bool *valid)
 
     free(err);
     err = NULL;
+    if (util_check_json_depth_file(config_path) != 0) {
+        ERROR("Invalid config file %s, unreadable or json nested too deep", config_path);
+        ret = -1;
+        goto out;
+    }
+
     v2_config = docker_image_config_v2_parse_file(config_path, NULL, &err);
     if (v2_config == NULL) {
         ERROR("Invalid config big data : %s", err);
@@ -3214,6 +3220,14 @@ int image_store_validate_manifest_schema_version_1(const char *path, bool *valid
     nret = snprintf(manifest_path, sizeof(manifest_path), "%s/%s", path, IMAGE_DIGEST_BIG_DATA_KEY);
     if (nret < 0 || (size_t)nret >= sizeof(manifest_path)) {
         ERROR("Failed to get big data manifest path");
+        ret = -1;
+        goto out;
+    }
+
+    // scan once before the first parse attempt: schema1, schema2 and oci
+    // manifests all live in the same file
+    if (util_check_json_depth_file(manifest_path) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", manifest_path);
         ret = -1;
         goto out;
     }
@@ -3292,6 +3306,14 @@ static int get_layers_from_manifest(const registry_manifest_schema1 *manifest, l
     for (i = (int)manifest->fs_layers_len - 1, index = 0; i >= 0; i--, index++) {
         free(err);
         err = NULL;
+        // check the embedded v1 compatibility JSON separately: it is a plain
+        // string inside the manifest, so the nested depth is invisible to the
+        // file level scan and its parse tree is freed recursively
+        if (util_check_json_depth(manifest->history[i]->v1compatibility) != 0) {
+            ERROR("Invalid v1 compatibility %d of manifest, json nested too deep", i);
+            ret = -1;
+            goto out;
+        }
         v1config = image_manifest_v1_compatibility_parse_data(manifest->history[i]->v1compatibility, NULL, &err);
         if (v1config == NULL) {
             ERROR("parse v1 compatibility %d failed, err: %s", i, err);
@@ -3470,6 +3492,12 @@ static int convert_to_v2_image_and_load(const char *path)
         return -1;
     }
 
+    if (util_check_json_depth_file(manifest_path) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", manifest_path);
+        ret = -1;
+        goto out;
+    }
+
     manifest = registry_manifest_schema1_parse_file(manifest_path, NULL, &err);
     if (manifest == NULL) {
         ERROR("parse manifest schema1 failed, err: %s", err);
@@ -3485,6 +3513,15 @@ static int convert_to_v2_image_and_load(const char *path)
 
     free(err);
     err = NULL;
+
+    // check the embedded v1 compatibility JSON separately: it is a plain
+    // string inside the manifest, so the nested depth is invisible to the
+    // file level scan and its parse tree is freed recursively
+    if (util_check_json_depth(manifest->history[0]->v1compatibility) != 0) {
+        ERROR("Invalid v1 compatibility of manifest, json nested too deep");
+        ret = -1;
+        goto out;
+    }
 
     config = docker_image_config_v2_parse_data(manifest->history[0]->v1compatibility, NULL, &err);
     if (config == NULL) {

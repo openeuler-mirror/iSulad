@@ -1118,6 +1118,12 @@ static int update_container_network_setting_lock(container_t *cont, const char *
     int ret = 0;
     parser_error err = NULL;
 
+    if (util_check_json_depth(setting_json) != 0) {
+        ERROR("Network settings json is nested too deep");
+        isulad_set_error_message("Network settings json is nested too deep");
+        return -1;
+    }
+
     container_lock(cont);
     free_container_network_settings(cont->network_settings);
     cont->network_settings = container_network_settings_parse_data(setting_json, NULL, &err);

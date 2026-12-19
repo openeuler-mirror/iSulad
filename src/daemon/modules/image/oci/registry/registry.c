@@ -119,6 +119,12 @@ static int parse_manifest_schema1(pull_descriptor *desc)
     size_t index = 0;
     image_manifest_v1_compatibility *v1config = NULL;
 
+    if (util_check_json_depth_file(desc->manifest.file) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", desc->manifest.file);
+        ret = -1;
+        goto out;
+    }
+
     manifest = registry_manifest_schema1_parse_file(desc->manifest.file, NULL, &err);
     if (manifest == NULL) {
         ERROR("parse manifest schema1 failed, err: %s", err);
@@ -149,6 +155,15 @@ static int parse_manifest_schema1(pull_descriptor *desc)
     for (i = (int)manifest->fs_layers_len - 1, index = 0; i >= 0; i--, index++) {
         free(err);
         err = NULL;
+        // the v1Compatibility is a json document embedded as a string, so
+        // the depth scan of the manifest file cannot see its nesting:
+        // check it on its own before the generated parser keeps deeply
+        // nested leftovers in its residual yajl tree, whose free is recursive
+        if (util_check_json_depth(manifest->history[i]->v1compatibility) != 0) {
+            ERROR("Invalid v1 compatibility of manifest %s, json nested too deep", desc->manifest.file);
+            ret = -1;
+            goto out;
+        }
         v1config = image_manifest_v1_compatibility_parse_data(manifest->history[i]->v1compatibility, NULL, &err);
         if (v1config == NULL) {
             ERROR("parse v1 compatibility %d failed, err: %s", i, err);
@@ -186,6 +201,12 @@ static int parse_manifest_schema2(pull_descriptor *desc)
     parser_error err = NULL;
     int ret = 0;
     size_t i = 0;
+
+    if (util_check_json_depth_file(desc->manifest.file) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", desc->manifest.file);
+        ret = -1;
+        goto out;
+    }
 
     manifest = registry_manifest_schema2_parse_file(desc->manifest.file, NULL, &err);
     if (manifest == NULL) {
@@ -239,6 +260,12 @@ static int parse_manifest_ociv1(pull_descriptor *desc)
     parser_error err = NULL;
     int ret = 0;
     size_t i = 0;
+
+    if (util_check_json_depth_file(desc->manifest.file) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", desc->manifest.file);
+        ret = -1;
+        goto out;
+    }
 
     manifest = oci_image_manifest_parse_file(desc->manifest.file, NULL, &err);
     if (manifest == NULL) {
@@ -823,12 +850,64 @@ static int set_loaded_time(pull_descriptor *desc, char *image_id)
     return ret;
 }
 
+// validate the time fields of an already parsed docker v2 config: shared
+// by the first parse of the config (parse_docker_config) and by the
+// schema1 path (check_time_valid), so the same config file is not
+// re-read, re-scanned and re-parsed a second time just for this check
+static int check_config_time_valid(const docker_image_config_v2 *conf)
+{
+    size_t i = 0;
+
+    // oci_valid_time() returns false for NULL too; log only the field
+    // location here since the value may be NULL and oci_valid_time()
+    // already records the concrete failure reason.
+    if (!oci_valid_time(conf->created)) {
+        ERROR("Invalid config created time");
+        return -1;
+    }
+
+    for (i = 0; i < conf->history_len; i++) {
+        if (!oci_valid_time(conf->history[i]->created)) {
+            ERROR("Invalid history created time at index %zu", i);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+// same time field validation for an already parsed oci image config;
+// kept separate because the two config types are distinct structs
+static int check_oci_config_time_valid(const oci_image_spec *conf)
+{
+    size_t i = 0;
+
+    if (!oci_valid_time(conf->created)) {
+        ERROR("Invalid config created time");
+        return -1;
+    }
+
+    for (i = 0; i < conf->history_len; i++) {
+        if (!oci_valid_time(conf->history[i]->created)) {
+            ERROR("Invalid history created time at index %zu", i);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
 static int check_time_valid(pull_descriptor *desc)
 {
     int ret = 0;
     parser_error err = NULL;
-    size_t i = 0;
     docker_image_config_v2 *conf = NULL;
+
+    if (util_check_json_depth_file(desc->config.file) != 0) {
+        ERROR("Invalid config file %s, unreadable or json nested too deep", desc->config.file);
+        ret = -1;
+        goto out;
+    }
 
     // oci/docker's configs are compatable
     conf = docker_image_config_v2_parse_file(desc->config.file, NULL, &err);
@@ -838,19 +917,7 @@ static int check_time_valid(pull_descriptor *desc)
         goto out;
     }
 
-    if (!oci_valid_time(conf->created)) {
-        ERROR("Invalid created time %s", conf->created);
-        ret = -1;
-        goto out;
-    }
-
-    for (i = 0; i < conf->history_len; i++) {
-        if (!oci_valid_time(conf->history[i]->created)) {
-            ERROR("Invalid history created time %s", conf->history[i]->created);
-            ret = -1;
-            goto out;
-        }
-    }
+    ret = check_config_time_valid(conf);
 
 out:
     free_docker_image_config_v2(conf);
@@ -953,6 +1020,12 @@ static int parse_docker_config(pull_descriptor *desc)
         return -1;
     }
 
+    if (util_check_json_depth_file(desc->config.file) != 0) {
+        ERROR("Invalid config file %s, unreadable or json nested too deep", desc->config.file);
+        ret = -1;
+        goto out;
+    }
+
     config = docker_image_config_v2_parse_file(desc->config.file, NULL, &err);
     if (config == NULL) {
         ERROR("parse image config v2 failed, err: %s", err);
@@ -987,6 +1060,13 @@ static int parse_docker_config(pull_descriptor *desc)
 
     desc->config.create_time = util_to_timestamp_from_str(config->created);
 
+    // validate the time fields against the config parsed above, the
+    // caller no longer re-parses this file just for this check
+    if (check_config_time_valid(config) != 0) {
+        ret = -1;
+        goto out;
+    }
+
 out:
     free_docker_image_config_v2(config);
     config = NULL;
@@ -1008,6 +1088,12 @@ static int parse_oci_config(pull_descriptor *desc)
     if (desc == NULL) {
         ERROR("Invalid NULL param");
         return -1;
+    }
+
+    if (util_check_json_depth_file(desc->config.file) != 0) {
+        ERROR("Invalid config file %s, unreadable or json nested too deep", desc->config.file);
+        ret = -1;
+        goto out;
     }
 
     config = oci_image_spec_parse_file(desc->config.file, NULL, &err);
@@ -1043,6 +1129,13 @@ static int parse_oci_config(pull_descriptor *desc)
     }
 
     desc->config.create_time = util_to_timestamp_from_str(config->created);
+
+    // same as parse_docker_config: validate the time fields against the
+    // config parsed above instead of re-parsing the file a second time
+    if (check_oci_config_time_valid(config) != 0) {
+        ret = -1;
+        goto out;
+    }
 
 out:
     free_oci_image_spec(config);
@@ -1687,6 +1780,12 @@ static int create_config_from_v1config(pull_descriptor *desc)
         return -1;
     }
 
+    if (util_check_json_depth_file(desc->manifest.file) != 0) {
+        ERROR("Invalid manifest file %s, unreadable or json nested too deep", desc->manifest.file);
+        ret = -1;
+        goto out;
+    }
+
     manifest = registry_manifest_schema1_parse_file(desc->manifest.file, NULL, &err);
     if (manifest == NULL) {
         ERROR("parse manifest schema1 failed, err: %s", err);
@@ -1704,6 +1803,14 @@ static int create_config_from_v1config(pull_descriptor *desc)
 
     // We need to convert v1 config to v2 config, so preserve v2 config's items only,
     // parse it as v2 config can do this directly.
+    // same as in parse_manifest_schema1: the embedded v1Compatibility json
+    // string needs its own depth check, the scan of the manifest file above
+    // cannot see its nesting
+    if (util_check_json_depth(manifest->history[0]->v1compatibility) != 0) {
+        ERROR("Invalid v1 compatibility of manifest %s, json nested too deep", desc->manifest.file);
+        ret = -1;
+        goto out;
+    }
     free(err);
     err = NULL;
     config = docker_image_config_v2_parse_data(manifest->history[0]->v1compatibility, NULL, &err);
@@ -1822,6 +1929,10 @@ static int registry_fetch(pull_descriptor *desc, bool *reuse)
     // If it's manifest schema1, create config. The config is composited by
     // the history[0].v1Compatibility in manifest and rootfs's diffID
     // note: manifest schema1 has been deprecated.
+    // The schema1 config file is generated right above, so its time fields
+    // are validated on this first parse; schema2/oci configs already had
+    // their time fields validated when parse_config() parsed the file,
+    // no second read of the same file is needed for them.
     if (is_manifest_schemav1(desc->manifest.media_type)) {
         ret = create_config_from_v1config(desc);
         if (ret != 0) {
@@ -1829,11 +1940,11 @@ static int registry_fetch(pull_descriptor *desc, bool *reuse)
             isulad_try_set_error_message("create config from v1 config failed");
             goto out;
         }
-    }
 
-    if (check_time_valid(desc) != 0) {
-        ret = -1;
-        goto out;
+        if (check_time_valid(desc) != 0) {
+            ret = -1;
+            goto out;
+        }
     }
 
 out:

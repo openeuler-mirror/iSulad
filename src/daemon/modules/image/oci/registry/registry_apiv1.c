@@ -240,6 +240,13 @@ static int fetch_search_result(pull_descriptor *desc, char *path, imagetool_sear
         goto out;
     }
 
+    if (util_check_json_depth(message->body) != 0) {
+        ERROR("Search result json is nested too deep");
+        isulad_try_set_error_message("Search result json is nested too deep");
+        ret = -1;
+        goto out;
+    }
+
     *result = imagetool_search_result_parse_data(message->body, NULL, &err);
     if (*result == NULL) {
         ERROR("Invalid search result:%s", err);

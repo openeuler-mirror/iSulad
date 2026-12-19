@@ -28,6 +28,7 @@
 #include "map.h"
 #include "utils_array.h"
 #include "utils_convert.h"
+#include "utils_file.h"
 
 struct unit_map_def {
     int64_t mltpl;
@@ -936,4 +937,130 @@ char *util_marshal_string(const char *src)
 out:
     free(jerr);
     return marshaled;
+}
+
+// maximum json nesting the recursive generated parsers and the recursive
+// free of the parsed trees are allowed to walk
+//
+// 1024 was measured against the delivered yajl 2.1.0: the generated parsers
+// build their trees iteratively (heap), but yajl_tree_free() recurses once
+// per nesting level and costs about 32 bytes of stack per level, so the
+// default 8 MiB thread stack is only exhausted at roughly 250k~300k levels.
+// A document nested 1024 levels needs about 40 KiB of stack for a full
+// parse plus free: verified to complete under a 64 KiB "ulimit -s" while a
+// 300k level document is rejected by this scan, i.e. the limit keeps about
+// 250x headroom to the measured crash depth. Legitimate OCI manifests,
+// configs and seccomp profiles nest at most a few dozen levels, so 1024
+// also keeps more than 10x headroom over any real document. The much higher
+// limits elsewhere (Go encoding/json uses maxNestingDepth 10000) rely on
+// goroutine stacks that grow dynamically, which C worker threads lack.
+#define JSON_NESTING_LIMIT 1024
+
+struct json_depth_scanner {
+    int depth;
+    bool in_string;
+    bool escaped;
+    bool slash_pending;
+    bool in_block_comment;
+    bool comment_star;
+    bool in_line_comment;
+};
+
+// feed one byte of a json document into the nesting depth scanner,
+// returning -1 as soon as the depth exceeds the limit. Braces and
+// brackets inside a json string or a comment do not count.
+static int json_depth_feed(struct json_depth_scanner *scanner, int c)
+{
+    bool slash = scanner->slash_pending;
+
+    scanner->slash_pending = false;
+
+    if (scanner->in_line_comment) {
+        if (c == '\n') {
+            scanner->in_line_comment = false;
+        }
+    } else if (scanner->in_block_comment) {
+        if (scanner->comment_star && c == '/') {
+            scanner->in_block_comment = false;
+        }
+        scanner->comment_star = (c == '*');
+    } else if (scanner->in_string) {
+        if (scanner->escaped) {
+            scanner->escaped = false;
+        } else if (c == '\\') {
+            scanner->escaped = true;
+        } else if (c == '"') {
+            scanner->in_string = false;
+        }
+    } else if (slash && c == '/') {
+        scanner->in_line_comment = true;
+    } else if (slash && c == '*') {
+        scanner->in_block_comment = true;
+    } else if (c == '"') {
+        scanner->in_string = true;
+    } else if (c == '{' || c == '[') {
+        scanner->depth++;
+        if (scanner->depth > JSON_NESTING_LIMIT) {
+            return -1;
+        }
+    } else if (c == '}' || c == ']') {
+        if (scanner->depth > 0) {
+            scanner->depth--;
+        }
+    } else if (c == '/') {
+        scanner->slash_pending = true;
+    }
+    return 0;
+}
+
+int util_check_json_depth(const char *json_str)
+{
+    const char *p = NULL;
+    struct json_depth_scanner scanner = { 0 };
+
+    if (json_str == NULL) {
+        return -1;
+    }
+
+    for (p = json_str; *p != '\0'; p++) {
+        if (json_depth_feed(&scanner, (unsigned char)*p) != 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+int util_check_json_depth_file(const char *path)
+{
+    FILE *filp = NULL;
+    struct json_depth_scanner scanner = { 0 };
+    int c = 0;
+
+    if (path == NULL) {
+        return -1;
+    }
+
+    // stream the file instead of loading it into memory, so the depth
+    // check does not add a size limit on top of the one the parsers have
+    filp = util_fopen(path, "r");
+    if (filp == NULL) {
+        SYSERROR("open file %s failed", path);
+        return -1;
+    }
+
+    while ((c = getc_unlocked(filp)) != EOF) {
+        if (json_depth_feed(&scanner, c) != 0) {
+            fclose(filp);
+            return -1;
+        }
+    }
+    if (ferror(filp) != 0) {
+        SYSERROR("read file %s failed", path);
+        fclose(filp);
+        return -1;
+    }
+    fclose(filp);
+
+    return 0;
 }

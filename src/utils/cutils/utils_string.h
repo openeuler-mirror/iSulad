@@ -39,6 +39,19 @@ int util_parse_byte_size_string(const char *s, int64_t *converted);
 
 int util_parse_percent_string(const char *s, long *converted);
 
+// Read-only scan of a json document before it is handed to the recursive
+// generated parsers: parsing and freeing the resulting trees recurse once
+// per nesting level, and a document from an untrusted source with extreme
+// nesting ("[[[[...") would exhaust the thread stack. Returns 0 when the
+// nesting depth stays within the limit and -1 when the input is NULL or
+// nests deeper than that.
+int util_check_json_depth(const char *json_str);
+
+// Same depth check streamed over a json file, without loading it into
+// memory: returns 0 when the file is readable and its nesting depth stays
+// within the limit, -1 otherwise.
+int util_check_json_depth_file(const char *path);
+
 // Breaks src_str into an array of string according to _sep,
 // note that two or more contiguous delimiter bytes  is considered to be a single delimiter
 char **util_string_split(const char *src_str, char _sep);
