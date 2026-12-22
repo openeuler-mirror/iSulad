@@ -41,6 +41,7 @@
 #include <isula_libutils/auto_cleanup.h>
 
 #include "service_container_api.h"
+#include "service_user.h"
 #include "utils.h"
 #include "err_msg.h"
 #include "events_sender_api.h"
@@ -186,62 +187,11 @@ out:
     return ret;
 }
 
-static int generate_user_and_groups_conf(const container_t *cont, defs_process_user **puser)
-{
-    int ret = -1;
-    char *username = NULL;
-
-    if (cont == NULL || cont->common_config == NULL) {
-        ERROR("Can not found container config");
-        return -1;
-    }
-
-    *puser = util_common_calloc_s(sizeof(defs_process_user));
-    if (*puser == NULL) {
-        ERROR("Out of memory");
-        return -1;
-    }
-
-    if (cont->common_config->config != NULL) {
-        username = cont->common_config->config->user;
-    }
-
-    /* username may be NULL, we will handle it as UID 0 in im_get_user_conf */
-    ret = im_get_user_conf(cont->common_config->image_type, cont->common_config->base_fs, cont->hostconfig, username,
-                           *puser);
-    if (ret != 0) {
-        ERROR("Get user failed with '%s'", username ? username : "");
-        free_defs_process_user(*puser);
-        *puser = NULL;
-    }
-
-    return ret;
-}
-
-static int update_process_user(const container_t *cont, const oci_runtime_spec *oci_spec)
-{
-    int ret = 0;
-    defs_process_user *puser = NULL;
-
-    if (generate_user_and_groups_conf(cont, &puser) != 0) {
-        ret = -1;
-        goto out;
-    }
-
-    free_defs_process_user(oci_spec->process->user);
-    oci_spec->process->user = puser;
-    puser = NULL;
-
-out:
-    free_defs_process_user(puser);
-    return ret;
-}
-
 static int renew_oci_config(const container_t *cont, oci_runtime_spec *oci_spec)
 {
     int ret = 0;
 
-    ret = update_process_user(cont, oci_spec);
+    ret = service_update_process_user(cont, oci_spec);
     if (ret != 0) {
         ERROR("Failed to update process user");
         goto out;
@@ -2104,7 +2054,7 @@ err_out:
     return NULL;
 }
 
-static int do_exec_container(const container_t *cont, const char *runtime, char * const console_fifos[],
+static int do_exec_container(const container_t *cont, const oci_runtime_spec *oci_spec, char * const console_fifos[],
                              defs_process_user *puser, const container_exec_request *request, int *exit_code)
 {
     int ret = 0;
@@ -2112,7 +2062,7 @@ static int do_exec_container(const container_t *cont, const char *runtime, char 
     char *loglevel = NULL;
     char *logdriver = NULL;
     const char *id = cont->common_config->id;
-    oci_runtime_spec *oci_spec = NULL;
+    const char *runtime = cont->runtime;
     defs_process *process_spec = NULL;
     rt_exec_params_t params = { 0 };
 
@@ -2133,17 +2083,6 @@ static int do_exec_container(const container_t *cont, const char *runtime, char 
         ERROR("Exec: Log driver is file, but engine log path is NULL");
         ret = -1;
         goto out;
-    }
-
-    // lcr reads the config from the file and will not lose it.
-    // so there is no need to get the config from oci_spec.
-    if (strcasecmp(runtime, "lcr") != 0) {
-        oci_spec = load_oci_config(cont->root_path, id);
-        if (oci_spec == NULL) {
-            ERROR("Failed to load oci config");
-            ret = -1;
-            goto out;
-        }
     }
 
     process_spec = make_exec_process_spec(cont->common_config->config, puser, runtime, request, oci_spec);
@@ -2174,7 +2113,7 @@ static int do_exec_container(const container_t *cont, const char *runtime, char 
     params.attach_stdin = request->attach_stdin;
     params.workdir = request->workdir;
 
-    if (runtime_exec(cont->common_config->id, runtime, &params, exit_code)) {
+    if (runtime_exec(id, runtime, &params, exit_code)) {
         ERROR("Runtime exec container failed");
         ret = -1;
         goto out;
@@ -2185,7 +2124,6 @@ out:
     free(engine_log_path);
     free(logdriver);
     free_defs_process(process_spec);
-    free_oci_runtime_spec(oci_spec);
 
     return ret;
 }
@@ -2317,25 +2255,6 @@ static void cleanup_exec_console_io(const container_t *cont, const char *fifopat
     delete_daemon_fifos(fifopath, (const char **)io_addresses);
 }
 
-static int get_exec_user_info(const container_t *cont, const char *username, defs_process_user **puser)
-{
-    int ret = 0;
-
-    *puser = util_common_calloc_s(sizeof(defs_process_user));
-    if (*puser == NULL) {
-        ERROR("Out of memory");
-        return -1;
-    }
-    ret = im_get_user_conf(cont->common_config->image_type, cont->common_config->base_fs, cont->hostconfig, username,
-                           *puser);
-    if (ret != 0) {
-        ERROR("Get user failed with '%s'", username ? username : "");
-        ret = -1;
-        goto out;
-    }
-out:
-    return ret;
-}
 static void get_exec_command(const container_exec_request *request, char *exec_command, size_t len)
 {
     size_t i;
@@ -2382,6 +2301,7 @@ int exec_container(const container_t *cont, const container_exec_request *reques
     char *iopath = NULL;
     pthread_t thread_id = 0;
     defs_process_user *puser = NULL;
+    oci_runtime_spec *oci_spec = NULL;
     char exec_command[EVENT_ARGS_MAX] = { 0x00 };
 
     if (cont == NULL || request == NULL || response == NULL) {
@@ -2423,18 +2343,9 @@ int exec_container(const container_t *cont, const container_exec_request *reques
         goto pack_response;
     }
 
-    if (request->user != NULL) {
-        if (get_exec_user_info(cont, request->user, &puser) != 0) {
-            cc = ISULAD_ERR_EXEC;
-            goto pack_response;
-        }
-    } else {
-        if (cont->common_config->config != NULL && cont->common_config->config->user != NULL) {
-            if (get_exec_user_info(cont, cont->common_config->config->user, &puser) != 0) {
-                cc = ISULAD_ERR_EXEC;
-                goto pack_response;
-            }
-        }
+    if (service_prepare_exec_user(cont, request->user, &oci_spec, &puser) != 0) {
+        cc = ISULAD_ERR_EXEC;
+        goto pack_response;
     }
 
     if (exec_prepare_console(cont, request, stdinfd, stdout_handler, stderr_handler, io_addresses, &iopath, &sync_fd,
@@ -2443,7 +2354,7 @@ int exec_container(const container_t *cont, const container_exec_request *reques
         goto pack_response;
     }
     (void)isulad_monitor_send_container_event(id, EXEC_START, -1, 0, exec_command, NULL);
-    if (do_exec_container(cont, cont->runtime, (char * const *)io_addresses, puser, request, &exit_code)) {
+    if (do_exec_container(cont, oci_spec, (char * const *)io_addresses, puser, request, &exit_code)) {
         cc = ISULAD_ERR_EXEC;
         goto pack_response;
     }
@@ -2458,6 +2369,7 @@ pack_response:
     free(io_addresses[1]);
     free(io_addresses[2]);
     free(iopath);
+    free_oci_runtime_spec(oci_spec);
     free_defs_process_user(puser);
 
     return (cc == ISULAD_SUCCESS) ? 0 : -1;

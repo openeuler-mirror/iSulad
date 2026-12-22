@@ -59,7 +59,8 @@ struct bim_ops {
     int (*merge_conf)(const char *img_name, container_config *container_spec);
 
     /* get user config ops */
-    int (*get_user_conf)(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser);
+    int (*get_user_conf)(const char *basefs, host_config *hc, const char *userstr,
+                         const oci_runtime_config_linux *config, defs_process_user *puser);
 
     /* list images */
     int (*list_ims)(const im_list_request *request, imagetool_images_list **images);
@@ -859,7 +860,7 @@ out:
 }
 
 int im_get_user_conf(const char *image_type, const char *basefs, host_config *hc, const char *userstr,
-                     defs_process_user *puser)
+                     const oci_runtime_config_linux *config, defs_process_user *puser)
 {
     int ret = 0;
     struct bim *bim = NULL;
@@ -881,7 +882,7 @@ int im_get_user_conf(const char *image_type, const char *basefs, host_config *hc
         goto out;
     }
 
-    ret = bim->ops->get_user_conf(basefs, hc, userstr, puser);
+    ret = bim->ops->get_user_conf(basefs, hc, userstr, config, puser);
     if (ret != 0) {
         ERROR("Failed to get user config");
         ret = -1;

@@ -125,13 +125,14 @@ out:
 }
 #endif
 
-int ext_get_user_conf(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser)
+int ext_get_user_conf(const char *basefs, host_config *hc, const char *userstr,
+                      const oci_runtime_config_linux *config, defs_process_user *puser)
 {
     if (basefs == NULL || puser == NULL) {
         ERROR("Empty basefs or puser");
         return -1;
     }
-    return get_user_from_image_roofs(basefs, hc, userstr, puser);
+    return get_user_from_image_roofs(basefs, hc, userstr, config, puser);
 }
 
 int ext_list_images(const im_list_request *request, imagetool_images_list **list)

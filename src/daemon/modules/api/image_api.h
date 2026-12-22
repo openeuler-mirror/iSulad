@@ -272,7 +272,7 @@ int im_remove_broken_rootfs(const char *image_type, const char *container_id);
 int im_merge_image_config(const char *image_type, const char *image_name, container_config *container_spec);
 
 int im_get_user_conf(const char *image_type, const char *basefs, host_config *hc, const char *userstr,
-                     defs_process_user *puser);
+                     const oci_runtime_config_linux *config, defs_process_user *puser);
 
 int im_list_images(const im_list_request *request, im_list_response **response);
 

@@ -207,86 +207,204 @@ static bool check_group_found(const char *group, const struct group *gbufp)
     return false;
 }
 
-static int do_proc_by_froup(FILE *f_group, const char *group, defs_process_user *puser, const char *matched_username,
-                            int *groupcnt)
-{
-    int errval = 0;
-    char buf[BUFSIZ] = { 0 };
-    bool groupfound = false;
-    struct group grp;
-    struct group *gbufp = NULL;
-
-    if (f_group == NULL) {
-        return 0;
-    }
-
-#if defined (__ANDROID__) || defined(__MUSL__)
-    errval = util_getgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp);
-#else
-    errval = fgetgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp);
-#endif
-    while (errval == 0 && gbufp != NULL) {
-        // Treat numeric group as valid GID
-        if (group == NULL) {
-            if (search_group_list(gbufp, matched_username, puser) != 0) {
-                return -1;
-            }
-#if defined (__ANDROID__) || defined(__MUSL__)
-            errval = util_getgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp);
-#else
-            errval = fgetgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp);
-#endif
-            continue;
-        }
-
-        groupfound = check_group_found(group, gbufp);
-        if (groupfound && *groupcnt != 1) {
-            // Continue search group list, but only take first found group
-            puser->gid = gbufp->gr_gid;
-            *groupcnt = 1;
-        }
-#if defined (__ANDROID__) || defined(__MUSL__)
-        errval = util_getgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp);
-#else
-        errval = fgetgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp);
-#endif
-    }
-
-    return 0;
-}
-
-static int proc_by_fgroup(FILE *f_group, const char *group, defs_process_user *puser, const char *matched_username)
+static int read_user_file(const char *basefs, const char *user_path, FILE **stream)
 {
     int ret = 0;
-    int gret = -1;
-    int groupcnt = 0;
-    long long n_grp = 0;
+    struct stat st;
+    char *real_path = NULL;
 
-    if (group != NULL || matched_username != NULL) {
-        if (do_proc_by_froup(f_group, group, puser, matched_username, &groupcnt) != 0) {
-            goto out;
-        }
+    if (util_realpath_in_scope(basefs, user_path, &real_path) < 0) {
+        ERROR("user target file '%s' real path must be under '%s'", user_path, basefs);
+        isulad_set_error_message("user target file '%s' real path must be under '%s'", user_path, basefs);
+        ret = -1;
+        goto out;
+    }
 
-        if (group != NULL && groupcnt == 0) {
-            gret = util_safe_llong(group, &n_grp);
-            // group is not a valid numeric GID
-            if (gret != 0) {
-                ERROR("Unable to find group '%s'", group);
-                isulad_set_error_message("Unable to find group '%s': no matching entries in group file", group);
-                ret = -1;
-                goto out;
-            }
-            if (n_grp < MINUID || n_grp > MAXUID) {
-                uids_gids_range_err_log();
-                ret = -1;
-                goto out;
-            }
-            puser->gid = (gid_t)n_grp;
+    errno = 0;
+    *stream = util_fopen(real_path, "r");
+    if (*stream == NULL) {
+        int err = errno != 0 ? errno : EIO;
+        // Missing account files are valid in minimal images. Keep the legacy passwd fallback.
+        if (err != ENOENT && strcmp(user_path, UnixGroupPath) == 0) {
+            ERROR("Failed to open %s: %s", user_path, strerror(err));
+            isulad_set_error_message("Failed to open %s: %s", user_path, strerror(err));
+            ret = -1;
+        } else if (err != ENOENT) {
+            WARN("Failed to open %s: %s", user_path, strerror(err));
         }
+        goto out;
+    }
+
+    if (fstat(fileno(*stream), &st) != 0) {
+        int err = errno;
+        ERROR("Failed to stat %s: %s", user_path, strerror(err));
+        isulad_set_error_message("Failed to stat %s: %s", user_path, strerror(err));
+        ret = -1;
+    } else if (st.st_size > REGULAR_FILE_SIZE) {
+        ERROR("File %s is more than %lld", real_path, (long long)REGULAR_FILE_SIZE);
+        isulad_set_error_message("File %s is more than %lld", user_path, (long long)REGULAR_FILE_SIZE);
+        ret = -1;
     }
 
 out:
+    free(real_path);
     return ret;
+}
+
+typedef struct {
+    const char *basefs;
+    bool initialized;
+    FILE *stream;
+    char *buf;
+    size_t len;
+} group_reader;
+
+// Resolve the group file only for a requested lookup. Reuse the same stream (or absence)
+// when explicit supplementary groups require a second pass.
+static int start_group_scan(group_reader *reader)
+{
+    if (!reader->initialized) {
+        if (read_user_file(reader->basefs, UnixGroupPath, &reader->stream) != 0) {
+            return -1;
+        }
+        reader->initialized = true;
+    } else if (reader->stream != NULL && fseek(reader->stream, 0, SEEK_SET) != 0) {
+        isulad_try_set_error_message("Failed to rewind /etc/group");
+        return -1;
+    }
+    return 0;
+}
+
+static int grow_group_buffer(group_reader *reader)
+{
+    size_t next = reader->len == 0 ? BUFSIZ : reader->len * 2;
+    char *buf = NULL;
+
+    // Bound scratch space for both the line and its member pointers by the group file size limit.
+    if (reader->len >= REGULAR_FILE_SIZE) {
+        isulad_try_set_error_message("Group entry exceeds the %lld byte buffer limit", (long long)REGULAR_FILE_SIZE);
+        return -1;
+    }
+    if (next > REGULAR_FILE_SIZE) {
+        next = REGULAR_FILE_SIZE;
+    }
+    buf = realloc(reader->buf, next);
+    if (buf == NULL) {
+        isulad_try_set_error_message("Failed to allocate group entry buffer");
+        return -1;
+    }
+    reader->buf = buf;
+    reader->len = next;
+    return 0;
+}
+
+// A NULL entry means EOF or an absent group file.
+static int read_group_entry(group_reader *reader, struct group *grp, struct group **entry)
+{
+    FILE *stream = reader->stream;
+    fpos_t pos;
+    int rc;
+
+    *entry = NULL;
+    if (stream == NULL) {
+        return 0;
+    }
+    if (reader->buf == NULL && grow_group_buffer(reader) != 0) {
+        return -1;
+    }
+    // The Android/musl parser may consume input before reporting ERANGE.
+    if (fgetpos(stream, &pos) != 0) {
+        isulad_try_set_error_message("Failed to get /etc/group position");
+        return -1;
+    }
+    for (;;) {
+#if defined(__ANDROID__) || defined(__MUSL__)
+        rc = util_getgrent_r(stream, grp, reader->buf, reader->len, entry);
+#else
+        rc = fgetgrent_r(stream, grp, reader->buf, reader->len, entry);
+#endif
+        if (ferror(stream) || (rc != 0 && rc != ENOENT && rc != ERANGE)) {
+            isulad_try_set_error_message("Failed to read /etc/group");
+            return -1;
+        }
+        if (rc != ERANGE) {
+            if (rc == ENOENT) {
+                *entry = NULL;
+            }
+            return 0;
+        }
+        if (grow_group_buffer(reader) != 0) {
+            return -1;
+        }
+        if (fsetpos(stream, &pos) != 0) {
+            isulad_try_set_error_message("Failed to restore /etc/group position");
+            return -1;
+        }
+    }
+}
+
+// Match container-side GID ranges, including non-contiguous mappings.
+static bool gid_is_mapped(const oci_runtime_config_linux *config, gid_t gid)
+{
+    size_t i;
+
+    for (i = 0; i < config->gid_mappings_len; i++) {
+        const defs_id_mapping *map = config->gid_mappings[i];
+        if (map != NULL && gid >= map->container_id && gid - map->container_id < map->size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int proc_by_fgroup(group_reader *reader, const char *group, defs_process_user *puser,
+                          const char *matched_username, const oci_runtime_config_linux *config)
+{
+    struct group grp;
+    struct group *entry = NULL;
+    long long n_grp = 0;
+
+    if (group == NULL && (matched_username == NULL || config == NULL)) {
+        return 0;
+    }
+
+    if (start_group_scan(reader) != 0) {
+        return -1;
+    }
+    while (true) {
+        if (read_group_entry(reader, &grp, &entry) != 0) {
+            return -1;
+        }
+        if (entry == NULL) {
+            break;
+        }
+        if (group != NULL) {
+            if (check_group_found(group, entry)) {
+                puser->gid = entry->gr_gid;
+                return 0;
+            }
+            continue;
+        }
+        // Only implicit memberships are constrained by the container GID range.
+        if (gid_is_mapped(config, entry->gr_gid) && search_group_list(entry, matched_username, puser) != 0) {
+            return -1;
+        }
+    }
+
+    if (group == NULL) {
+        return 0;
+    }
+    if (util_safe_llong(group, &n_grp) != 0) {
+        ERROR("Unable to find group '%s'", group);
+        isulad_set_error_message("Unable to find group '%s': no matching entries in group file", group);
+        return -1;
+    }
+    if (n_grp < MINUID || n_grp > MAXUID) {
+        uids_gids_range_err_log();
+        return -1;
+    }
+    puser->gid = (gid_t)n_grp;
+    return 0;
 }
 
 static int append_additional_groups(const struct group *grp, struct group **groups, size_t *len)
@@ -372,22 +490,27 @@ out:
     return ret;
 }
 
-static int get_additional_groups(char **additional_groups, size_t additional_groups_len, FILE *f_group,
+static int get_additional_groups(char **additional_groups, size_t additional_groups_len, group_reader *reader,
                                  defs_process_user *puser)
 {
     int ret = 0;
     size_t i;
     size_t groups_len = 0;
-    char buf[BUFSIZ] = { 0 };
     struct group grp;
     struct group *gbufp = NULL;
     struct group *groups = NULL;
 
-#if defined (__ANDROID__) || defined(__MUSL__)
-    while (f_group != NULL && util_getgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp) == 0) {
-#else
-    while (f_group != NULL && fgetgrent_r(f_group, &grp, buf, sizeof(buf), &gbufp) == 0) {
-#endif
+    if (start_group_scan(reader) != 0) {
+        return -1;
+    }
+    while (true) {
+        if (read_group_entry(reader, &grp, &gbufp) != 0) {
+            ret = -1;
+            goto cleanup;
+        }
+        if (gbufp == NULL) {
+            break;
+        }
         for (i = 0; i < additional_groups_len; i++) {
             if (!group_matched(additional_groups[i], gbufp)) {
                 continue;
@@ -416,39 +539,6 @@ cleanup:
     return ret;
 }
 
-static int read_user_file(const char *basefs, const char *user_path, FILE **stream)
-{
-    int ret = 0;
-    int64_t filesize = 0;
-    char *real_path = NULL;
-
-    if (util_realpath_in_scope(basefs, user_path, &real_path) < 0) {
-        ERROR("user target file '%s' real path must be under '%s'", user_path, basefs);
-        isulad_set_error_message("user target file '%s' real path must be under '%s'", user_path, basefs);
-        ret = -1;
-        goto out;
-    }
-
-    filesize = util_file_size(real_path);
-    if (filesize > REGULAR_FILE_SIZE) {
-        ERROR("File %s is more than %lld", real_path, (long long)REGULAR_FILE_SIZE);
-        isulad_set_error_message("File %s is more than %lld", real_path, (long long)REGULAR_FILE_SIZE);
-        ret = -1;
-        goto out;
-    }
-
-    *stream = util_fopen(real_path, "r");
-    if (*stream == NULL) {
-        SYSWARN("Failed to open %s.", real_path);
-        ret = 0;
-        goto out;
-    }
-
-out:
-    free(real_path);
-    return ret;
-}
-
 static int resolve_basefs(const char *basefs, char **resolved_basefs)
 {
     struct stat s;
@@ -473,7 +563,8 @@ static int resolve_basefs(const char *basefs, char **resolved_basefs)
     return 0;
 }
 
-static int get_exec_user(const char *username, FILE *f_passwd, FILE *f_group, defs_process_user *puser)
+static int get_exec_user(const char *username, FILE *f_passwd, group_reader *reader, defs_process_user *puser,
+                         const oci_runtime_config_linux *config)
 {
     int ret = 0;
     char *tmp = NULL;
@@ -492,7 +583,7 @@ static int get_exec_user(const char *username, FILE *f_passwd, FILE *f_group, de
     }
 
     // proc by f_group
-    ret = proc_by_fgroup(f_group, group, puser, matched_username);
+    ret = proc_by_fgroup(reader, group, puser, matched_username, config);
     if (ret != 0) {
         ret = -1;
         goto cleanup;
@@ -504,11 +595,12 @@ cleanup:
     return ret;
 }
 
-int get_user_from_image_roofs(const char *basefs, const host_config *hc, const char *userstr, defs_process_user *puser)
+int get_user_from_image_roofs(const char *basefs, const host_config *hc, const char *userstr,
+                              const oci_runtime_config_linux *config, defs_process_user *puser)
 {
     int ret = 0;
     FILE *f_passwd = NULL;
-    FILE *f_group = NULL;
+    group_reader reader = { 0 };
     char *resolved_basefs = NULL;
 
     if (basefs == NULL || puser == NULL || hc == NULL) {
@@ -524,12 +616,14 @@ int get_user_from_image_roofs(const char *basefs, const host_config *hc, const c
     if (ret != 0) {
         goto cleanup;
     }
-    ret = read_user_file(resolved_basefs, UnixGroupPath, &f_group);
-    if (ret != 0) {
-        goto cleanup;
-    }
+    reader.basefs = resolved_basefs;
 
-    ret = get_exec_user(userstr, f_passwd, f_group, puser);
+    // Only inherit memberships covered by the container's saved mapping, never from the host rootfs.
+    if (strcmp(resolved_basefs, "/") == 0 || config == NULL || config->uid_mappings == NULL ||
+        config->uid_mappings_len == 0 || config->gid_mappings == NULL || config->gid_mappings_len == 0) {
+        config = NULL;
+    }
+    ret = get_exec_user(userstr, f_passwd, &reader, puser, config);
     if (ret != 0) {
         goto cleanup;
     }
@@ -541,11 +635,7 @@ int get_user_from_image_roofs(const char *basefs, const host_config *hc, const c
             ret = -1;
             goto cleanup;
         }
-        // Rewind f_group to serach from beginning again.
-        if (f_group != NULL) {
-            rewind(f_group);
-        }
-        ret = get_additional_groups(hc->group_add, hc->group_add_len, f_group, puser);
+        ret = get_additional_groups(hc->group_add, hc->group_add_len, &reader, puser);
         if (ret != 0) {
             goto cleanup;
         }
@@ -562,8 +652,9 @@ cleanup:
     if (f_passwd != NULL) {
         fclose(f_passwd);
     }
-    if (f_group != NULL) {
-        fclose(f_group);
+    free(reader.buf);
+    if (reader.stream != NULL) {
+        fclose(reader.stream);
     }
 
     free(resolved_basefs);

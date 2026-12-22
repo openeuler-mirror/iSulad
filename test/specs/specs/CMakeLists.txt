@@ -21,6 +21,8 @@ add_executable(${EXE}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/utils/cutils/map/rb_tree.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/volume/volume.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/volume/local.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/image/image_rootfs_handler.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/service/service_user.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/spec/specs.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/spec/parse_volume.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/spec/specs_mount.c
@@ -45,9 +47,15 @@ add_executable(${EXE}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../test/mocks/image_mock.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../test/mocks/sender_mock.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../test/mocks/cdi_operate_api_mock.cc
+    image_groups_ut.cc
     specs_ut.cc)
 
+if (ANDROID OR MUSL)
+    target_sources(${EXE} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/utils/cutils/utils_pwgr.c)
+endif()
+
 target_include_directories(${EXE} PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/service
     ${GTEST_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/daemon/modules/image/oci
@@ -89,7 +97,7 @@ target_include_directories(${EXE} PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../test/mocks
     )
 
-set_target_properties(${EXE} PROPERTIES LINK_FLAGS "-Wl,--wrap,util_common_calloc_s -Wl,--wrap,util_smart_calloc_s -Wl,--wrap,get_readonly_default_oci_spec")
+set_target_properties(${EXE} PROPERTIES LINK_FLAGS "-Wl,--wrap,util_fopen -Wl,--wrap,util_common_calloc_s -Wl,--wrap,util_smart_calloc_s -Wl,--wrap,get_readonly_default_oci_spec")
 target_link_libraries(${EXE} ${GTEST_BOTH_LIBRARIES} ${GMOCK_LIBRARY} ${GMOCK_MAIN_LIBRARY} ${CMAKE_THREAD_LIBS_INIT} ${ISULA_LIBUTILS_LIBRARY} -lgrpc++ -lprotobuf -lcrypto -lyajl -lz)
 add_test(NAME ${EXE} COMMAND ${EXE} --gtest_output=xml:${EXE}-Results.xml)
 set_tests_properties(${EXE} PROPERTIES TIMEOUT 120)

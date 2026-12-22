@@ -40,7 +40,8 @@ int ext_delete_rf(const im_delete_rootfs_request *request);
 char *ext_resolve_image_name(const char *image_name);
 
 int ext_merge_conf(const char *img_name, container_config *container_spec);
-int ext_get_user_conf(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser);
+int ext_get_user_conf(const char *basefs, host_config *hc, const char *userstr,
+                      const oci_runtime_config_linux *config, defs_process_user *puser);
 int ext_list_images(const im_list_request *request, imagetool_images_list **list);
 int ext_remove_image(const im_rmi_request *request);
 int ext_inspect_image(const im_inspect_request *request, char **inspected_json);
