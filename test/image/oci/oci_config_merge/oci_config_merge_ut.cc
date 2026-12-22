@@ -15,7 +15,11 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <vector>
 #include <gtest/gtest.h>
+#include "err_msg.h"
+#include "image_spec_merge.h"
+#include "utils.h"
 #include "mock.h"
 #include "isula_libutils/oci_runtime_spec.h"
 #include "oci_config_merge.h"
@@ -66,6 +70,69 @@ void *util_smart_calloc_s_fail(size_t size, size_t len)
     } else {
         return __real_util_smart_calloc_s(size, len);
     }
+}
+
+TEST(oci_config_merge_ut, reject_oversized_env_before_allocation)
+{
+    container_config config = {};
+    const char *image[] = { "A=first", "A=second" };
+    const size_t limit = LIST_ENV_SIZE_MAX;
+
+    // No backing array is needed: invalid counts must be rejected before accessing entries.
+    DAEMON_CLEAR_ERRMSG();
+    MOCK_SET_V(util_common_calloc_s, [](size_t) -> void * {
+        ADD_FAILURE() << "Unexpected allocation for oversized environment";
+        return nullptr;
+    });
+    config.env_len = limit - 1;
+    EXPECT_EQ(image_spec_merge_env(image, 2, &config), -1);
+    EXPECT_NE(g_isulad_errmsg, nullptr);
+    DAEMON_CLEAR_ERRMSG();
+
+    config.env_len = limit + 1;
+    EXPECT_EQ(image_spec_merge_env(image, 1, &config), -1);
+    EXPECT_NE(g_isulad_errmsg, nullptr);
+    MOCK_CLEAR_P(util_common_calloc_s);
+    DAEMON_CLEAR_ERRMSG();
+}
+
+TEST(oci_config_merge_ut, accept_env_at_limit_when_all_keys_are_covered)
+{
+    container_config config = {};
+    std::vector<const char *> image(LIST_ENV_SIZE_MAX - 1, "A=image");
+    config.env = single_array_from_string("A=container");
+    ASSERT_NE(config.env, nullptr);
+    config.env_len = 1;
+    char **original = config.env;
+
+    EXPECT_EQ(image_spec_merge_env(image.data(), image.size(), &config), 0);
+    EXPECT_EQ(config.env, original);
+    EXPECT_EQ(config.env_len, 1U);
+    EXPECT_STREQ(config.env[0], "A=container");
+    free(config.env[0]);
+    free(config.env);
+}
+
+TEST(oci_config_merge_ut, preserve_env_precedence_and_order)
+{
+    container_config config = {};
+    const char *image[] = { "A=image", "B=first", "B=second", "C=x=y", "a=lower" };
+    config.env = single_array_from_string("A=container");
+    ASSERT_NE(config.env, nullptr);
+    config.env_len = 1;
+
+    EXPECT_EQ(image_spec_merge_env(image, 5, &config), 0);
+    EXPECT_EQ(config.env_len, 4U);
+    if (config.env_len == 4) {
+        EXPECT_STREQ(config.env[0], "A=container");
+        EXPECT_STREQ(config.env[1], "B=first");
+        EXPECT_STREQ(config.env[2], "C=x=y");
+        EXPECT_STREQ(config.env[3], "a=lower");
+    }
+    for (size_t i = 0; i < config.env_len; i++) {
+        free(config.env[i]);
+    }
+    free(config.env);
 }
 
 TEST(oci_config_merge_ut, test_oci_image_merge_config)
