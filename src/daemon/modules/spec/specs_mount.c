@@ -1915,6 +1915,22 @@ static int merge_custom_devices(oci_runtime_spec *oci_spec, host_config_devices_
         cgroup_permissions = device->cgroup_permissions;
         dir_in_container = device->path_in_container;
 
+        if (dir_in_container == NULL) {
+            ERROR("Missing device path in container at index %zu", i);
+            isulad_set_error_message("Missing device path in container at index %zu", i);
+            ret = -1;
+            goto out;
+        }
+
+        /* server side re-check: reject any ".." component in the container path */
+        if (util_path_has_dot_dot(dir_in_container)) {
+            ERROR("Device path in container %s must not contain \"..\"", dir_in_container);
+            isulad_set_error_message("Invalid device path in container: %s must not contain \"..\"",
+                                     dir_in_container);
+            ret = -1;
+            goto out;
+        }
+
         if (util_dir_exists(path_on_host)) {
             ret = merge_all_devices_in_dir(path_on_host, dir_in_container, cgroup_permissions, oci_spec);
             if (ret != 0) {

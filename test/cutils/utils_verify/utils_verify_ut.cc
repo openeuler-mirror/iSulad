@@ -49,6 +49,20 @@ TEST(utils_verify, test_util_validate_absolute_path)
     ASSERT_EQ(util_validate_absolute_path("isulad"), -1);
 }
 
+TEST(utils_verify, test_util_path_has_dot_dot)
+{
+    EXPECT_TRUE(util_path_has_dot_dot(nullptr));
+    const char *with_parent[] = { "..", "../dev", "/dev/..", "/dev/../etc", "/a/../b", "/dev//../etc", "/dev/..//" };
+    for (const char *path : with_parent) {
+        EXPECT_TRUE(util_path_has_dot_dot(path)) << path;
+    }
+
+    const char *without_parent[] = { "", "/", "/dev/null", "/dev/./a", "/...", "/..a", "/dev/a..", "/dev/a..b" };
+    for (const char *path : without_parent) {
+        EXPECT_FALSE(util_path_has_dot_dot(path)) << path;
+    }
+}
+
 TEST(utils_verify, test_util_validate_unix_socket)
 {
     ASSERT_EQ(util_validate_unix_socket("unix:///etc/isulad"), true);

@@ -67,6 +67,35 @@ int util_validate_absolute_path(const char *path)
     return nret;
 }
 
+bool util_path_has_dot_dot(const char *path)
+{
+    const char *p = NULL;
+
+    if (path == NULL) {
+        return true;
+    }
+
+    /* reject any ".." path component, e.g. "/dev/../etc" or "/a/../../b" */
+    p = path;
+    while (*p != '\0') {
+        const char *seg = p;
+        size_t len = 0;
+
+        while (p[len] != '\0' && p[len] != '/') {
+            len++;
+        }
+        if (len == 2 && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+        p = seg + len;
+        while (*p == '/') {
+            p++;
+        }
+    }
+
+    return false;
+}
+
 #ifdef ENABLE_GRPC_REMOTE_CONNECT
 static bool util_vaildate_tcp_socket(const char *socket)
 {

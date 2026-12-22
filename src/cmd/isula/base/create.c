@@ -1820,6 +1820,14 @@ static int check_parsed_devices(const char *devices, const char *cgroup_permissi
         ret = -1;
         goto out;
     }
+
+    /* reject path traversal out of the expected directory */
+    if (util_path_has_dot_dot(path_in_container)) {
+        COMMAND_ERROR("Invalid value \"%s\" for flag --device: path %s must not contain \"..\"", devices,
+                      path_in_container);
+        ret = -1;
+        goto out;
+    }
 out:
     return ret;
 }

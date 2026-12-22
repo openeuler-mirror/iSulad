@@ -45,6 +45,9 @@ bool util_valid_signal(int sig);
 
 int util_validate_absolute_path(const char *path);
 
+/* Return true for NULL or a complete ".." component delimited by '/' or path boundaries. */
+bool util_path_has_dot_dot(const char *path);
+
 bool util_validate_unix_socket(const char *socket);
 
 bool util_validate_socket(const char *socket);

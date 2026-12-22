@@ -19,6 +19,7 @@
 #include "mock.h"
 #include "isula_libutils/oci_runtime_spec.h"
 #include "specs_api.h"
+#include "err_msg.h"
 #include "specs_mount.h"
 #include "specs_namespace.h"
 #include "specs_security.h"
@@ -663,6 +664,34 @@ TEST_F(SpecsUnitTest, test_spec_add_multiple_process_env)
     free(envs[0]);
     free(envs[1]);
     free(envs);
+}
+
+TEST_F(SpecsUnitTest, test_merge_conf_devices_rejects_invalid_container_path)
+{
+    oci_runtime_spec spec = {};
+    host_config host = {};
+    host_config_devices_element device = {};
+    host_config_devices_element *devices[] = { &device };
+    char source[] = "/dev/null";
+    char permissions[] = "rwm";
+    char target[] = "/dev/../null";
+
+    device.path_on_host = source;
+    device.cgroup_permissions = permissions;
+    host.devices = devices;
+    host.devices_len = 1;
+
+    DAEMON_CLEAR_ERRMSG();
+    EXPECT_EQ(merge_conf_devices(&spec, &host), -1);
+    EXPECT_STREQ(g_isulad_errmsg, "Missing device path in container at index 0");
+    EXPECT_EQ(spec.linux, nullptr);
+    DAEMON_CLEAR_ERRMSG();
+
+    device.path_in_container = target;
+    EXPECT_EQ(merge_conf_devices(&spec, &host), -1);
+    EXPECT_STREQ(g_isulad_errmsg, "Invalid device path in container: /dev/../null must not contain \"..\"");
+    EXPECT_EQ(spec.linux, nullptr);
+    DAEMON_CLEAR_ERRMSG();
 }
 
 TEST_F(SpecsUnitTest, test_spec_add_device)
