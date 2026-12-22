@@ -1901,7 +1901,7 @@ static int merge_custom_devices(oci_runtime_spec *oci_spec, host_config_devices_
     size_t i = 0;
     char *path_on_host = NULL;
     char *cgroup_permissions = NULL;
-    char *dir_in_container = NULL;
+    const char *container_path = NULL;
     host_config_devices_element *device = NULL;
 
     if (oci_spec == NULL) {
@@ -1910,29 +1910,39 @@ static int merge_custom_devices(oci_runtime_spec *oci_spec, host_config_devices_
     }
 
     for (i = 0; i < devices_len; i++) {
+        bool is_dir;
+
         device = devices[i];
         path_on_host = device->path_on_host;
         cgroup_permissions = device->cgroup_permissions;
-        dir_in_container = device->path_in_container;
-
-        if (dir_in_container == NULL) {
+        is_dir = util_dir_exists(path_on_host);
+        if (!is_dir && device->path_in_container == NULL) {
             ERROR("Missing device path in container at index %zu", i);
             isulad_set_error_message("Missing device path in container at index %zu", i);
             ret = -1;
             goto out;
         }
 
-        /* server side re-check: reject any ".." component in the container path */
-        if (util_path_has_dot_dot(dir_in_container)) {
-            ERROR("Device path in container %s must not contain \"..\"", dir_in_container);
-            isulad_set_error_message("Invalid device path in container: %s must not contain \"..\"",
-                                     dir_in_container);
+        /* Only directories can default to the host path. Spaces are valid in API targets. */
+        container_path = device->path_in_container != NULL ? device->path_in_container : path_on_host;
+        if (container_path == NULL || container_path[0] != '/') {
+            ERROR("Invalid device path in container at index %zu", i);
+            isulad_set_error_message("Invalid device path in container at index %zu", i);
             ret = -1;
             goto out;
         }
 
-        if (util_dir_exists(path_on_host)) {
-            ret = merge_all_devices_in_dir(path_on_host, dir_in_container, cgroup_permissions, oci_spec);
+        /* server side re-check: reject any ".." component in the container path */
+        if (util_path_has_dot_dot(container_path)) {
+            ERROR("Device path in container %s must not contain \"..\"", container_path);
+            isulad_set_error_message("Invalid device path in container: %s must not contain \"..\"",
+                                     container_path);
+            ret = -1;
+            goto out;
+        }
+
+        if (is_dir) {
+            ret = merge_all_devices_in_dir(path_on_host, device->path_in_container, cgroup_permissions, oci_spec);
             if (ret != 0) {
                 ERROR("Failed to merge all devices in directory:%s", path_on_host);
                 ret = -1;

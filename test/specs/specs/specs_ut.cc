@@ -13,6 +13,9 @@
  * Create: 2020-02-18
  */
 
+#include <memory>
+#include <string>
+#include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <gtest/gtest.h>
@@ -666,6 +669,8 @@ TEST_F(SpecsUnitTest, test_spec_add_multiple_process_env)
     free(envs);
 }
 
+#endif /* ENABLE_CDI */
+
 TEST_F(SpecsUnitTest, test_merge_conf_devices_rejects_invalid_container_path)
 {
     oci_runtime_spec spec = {};
@@ -692,8 +697,131 @@ TEST_F(SpecsUnitTest, test_merge_conf_devices_rejects_invalid_container_path)
     EXPECT_STREQ(g_isulad_errmsg, "Invalid device path in container: /dev/../null must not contain \"..\"");
     EXPECT_EQ(spec.linux, nullptr);
     DAEMON_CLEAR_ERRMSG();
+
+    char empty[] = "";
+    char relative[] = "dev/test";
+    for (char *invalid : { empty, relative }) {
+        device.path_in_container = invalid;
+        EXPECT_EQ(merge_conf_devices(&spec, &host), -1);
+        EXPECT_STREQ(g_isulad_errmsg, "Invalid device path in container at index 0");
+        EXPECT_EQ(spec.linux, nullptr);
+        DAEMON_CLEAR_ERRMSG();
+    }
 }
 
+TEST_F(SpecsUnitTest, test_merge_conf_devices_accepts_spaces_in_explicit_target)
+{
+    host_config host = {};
+    host_config_devices_element device = {};
+    host_config_devices_element *devices[] = { &device };
+    char source[] = "/dev/null";
+    char target[] = "/dev/my device";
+    char permissions[] = "rw";
+
+    device.path_on_host = source;
+    device.path_in_container = target;
+    device.cgroup_permissions = permissions;
+    host.devices = devices;
+    host.devices_len = 1;
+
+    std::unique_ptr<oci_runtime_spec, decltype(&free_oci_runtime_spec)> spec(
+        static_cast<oci_runtime_spec *>(util_common_calloc_s(sizeof(oci_runtime_spec))), free_oci_runtime_spec);
+    ASSERT_NE(spec, nullptr);
+    ASSERT_EQ(merge_conf_devices(spec.get(), &host), 0);
+    ASSERT_NE(spec->linux, nullptr);
+    ASSERT_EQ(spec->linux->devices_len, 1U);
+    EXPECT_STREQ(spec->linux->devices[0]->path, target);
+}
+
+// Verify the device paths and permissions merged from the three Devices
+// entries: the directory default, the explicit directory target and the
+// single device file.
+static void expect_merged_device_paths(const oci_runtime_spec *spec)
+{
+    bool foundDefault = false;
+    bool foundExplicit = false;
+    bool foundSingle = false;
+    for (size_t i = 0; i < spec->linux->devices_len; i++) {
+        ASSERT_NE(spec->linux->devices[i]->path, nullptr);
+        const std::string path(spec->linux->devices[i]->path);
+        const char *permissions = spec->linux->resources->devices[i]->access;
+        if (path == "/dev/pts/ptmx") {
+            EXPECT_STREQ(permissions, "rwm");
+            foundDefault = true;
+        } else if (path.find("/dev/my terminals/") == 0 && path.substr(path.rfind('/') + 1) == "ptmx") {
+            EXPECT_STREQ(permissions, "rw");
+            foundExplicit = true;
+        } else if (path == "/dev/test") {
+            EXPECT_STREQ(permissions, "r");
+            foundSingle = true;
+        }
+    }
+    EXPECT_TRUE(foundDefault);
+    EXPECT_TRUE(foundExplicit);
+    EXPECT_TRUE(foundSingle);
+}
+
+TEST_F(SpecsUnitTest, test_merge_conf_devices_defaults_directory_target)
+{
+    if (access("/dev/pts/ptmx", F_OK) != 0) {
+#ifdef GTEST_SKIP
+        GTEST_SKIP() << "devpts is unavailable";
+#else
+        fprintf(stderr, "Skipping device directory test because devpts is unavailable\n");
+        return;
+#endif
+    }
+    const char *json = R"({"Devices": [
+        {"PathOnHost": "/dev/pts", "CgroupPermissions": "rwm"},
+        {"PathOnHost": "/dev/pts", "PathInContainer": "/dev/my terminals", "CgroupPermissions": "rw"},
+        {"PathOnHost": "/dev/null", "PathInContainer": "/dev/test", "CgroupPermissions": "r"}]})";
+    parser_error err = nullptr;
+    std::unique_ptr<host_config, decltype(&free_host_config)> host(host_config_parse_data(json, nullptr, &err),
+                                                                  free_host_config);
+    EXPECT_EQ(err, nullptr);
+    free(err);
+    ASSERT_NE(host, nullptr);
+    ASSERT_EQ(host->devices_len, 3U);
+    ASSERT_EQ(host->devices[0]->path_in_container, nullptr);
+
+    std::unique_ptr<oci_runtime_spec, decltype(&free_oci_runtime_spec)> spec(
+        static_cast<oci_runtime_spec *>(util_common_calloc_s(sizeof(oci_runtime_spec))), free_oci_runtime_spec);
+    ASSERT_NE(spec, nullptr);
+    ASSERT_EQ(merge_conf_devices(spec.get(), host.get()), 0);
+    ASSERT_NE(spec->linux, nullptr);
+    ASSERT_NE(spec->linux->resources, nullptr);
+    ASSERT_EQ(spec->linux->devices_len, spec->linux->resources->devices_len);
+    expect_merged_device_paths(spec.get());
+    EXPECT_EQ(host->devices[0]->path_in_container, nullptr);
+}
+
+TEST_F(SpecsUnitTest, test_merge_conf_devices_validates_default_directory_target)
+{
+    oci_runtime_spec spec = {};
+    host_config host = {};
+    host_config_devices_element device = {};
+    host_config_devices_element *devices[] = { &device };
+    char source[] = "/dev/../dev";
+
+    device.path_on_host = source;
+    host.devices = devices;
+    host.devices_len = 1;
+
+    DAEMON_CLEAR_ERRMSG();
+    EXPECT_EQ(merge_conf_devices(&spec, &host), -1);
+    EXPECT_STREQ(g_isulad_errmsg, "Invalid device path in container: /dev/../dev must not contain \"..\"");
+    EXPECT_EQ(spec.linux, nullptr);
+    DAEMON_CLEAR_ERRMSG();
+
+    char relative[] = ".";
+    device.path_on_host = relative;
+    EXPECT_EQ(merge_conf_devices(&spec, &host), -1);
+    EXPECT_STREQ(g_isulad_errmsg, "Invalid device path in container at index 0");
+    EXPECT_EQ(spec.linux, nullptr);
+    DAEMON_CLEAR_ERRMSG();
+}
+
+#ifdef ENABLE_CDI
 TEST_F(SpecsUnitTest, test_spec_add_device)
 {
     defs_device *device = (defs_device *)util_common_calloc_s(sizeof(defs_device));
