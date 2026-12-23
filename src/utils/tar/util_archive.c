@@ -29,8 +29,6 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
-#include <pwd.h>
-#include <netdb.h>
 #include <sys/mount.h>
 #include <sys/capability.h>
 #include <sys/file.h>
@@ -273,13 +271,8 @@ static int make_safedir_is_noexec(const char *flock_path, const char *dstdir, ch
     return 0;
 }
 
-// fix loading of nsswitch based config inside chroot under glibc
 static int do_safe_chroot(const char *dstdir)
 {
-    // don't call getpwnam
-    // because it will change file with nobody uid/gid which copied from host to container
-    // if nobody uid/gid is different between host and container
-
     // set No New Privileges
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 
@@ -693,6 +686,7 @@ int archive_unpack_handler(const struct io_read_wrapper *content, const struct a
     archive_read_support_filter_all(a);
     archive_read_support_format_all(a);
 
+    // Restore ownership by numeric UID/GID to avoid NSS lookups inside the chroot.
     ext = archive_write_disk_new();
     if (ext == NULL) {
         ERROR("archive write disk new failed");
@@ -701,7 +695,6 @@ int archive_unpack_handler(const struct io_read_wrapper *content, const struct a
         goto out;
     }
     archive_write_disk_set_options(ext, flags);
-    archive_write_disk_set_standard_lookup(ext);
 
     ret = archive_read_open(a, mydata, NULL, read_content, NULL);
     if (ret != 0) {
@@ -1203,13 +1196,13 @@ static int tar_all(const struct io_write_wrapper *writer, const char *tar_dir, c
     struct archive *w = NULL;
     int ret = ARCHIVE_OK;
 
+    // Record numeric UID/GID without looking up names inside the chroot.
     r = archive_read_disk_new();
     if (r == NULL) {
         ERROR("archive read disk new failed");
         fprintf(stderr, "archive read disk new failed");
         return -1;
     }
-    archive_read_disk_set_standard_lookup(r);
     archive_read_disk_set_symlink_physical(r);
     archive_read_disk_set_behavior(r, ARCHIVE_READDISK_NO_TRAVERSE_MOUNTS);
     ret = archive_read_disk_open(r, tar_dir);
