@@ -1168,6 +1168,13 @@ static int do_update_resources(const container_update_request *request, containe
         goto out;
     }
 
+    if (util_check_json_depth(request->host_config) != 0) {
+        ERROR("Host config json is nested too deep");
+        isulad_set_error_message("Host config json is nested too deep");
+        ret = -1;
+        goto out;
+    }
+
     hostconfig = host_config_parse_data(request->host_config, NULL, &err);
     if (hostconfig == NULL) {
         ERROR("Failed to parse host config data:%s", err);

@@ -314,6 +314,12 @@ static int get_bearer_token(pull_descriptor *desc, challenge *c)
         goto out;
     }
 
+    if (util_check_json_depth(output) != 0) {
+        ERROR("Token response json is nested too deep");
+        ret = -1;
+        goto out;
+    }
+
     token = registry_token_parse_data(output, NULL, &err);
     if (token == NULL) {
         ret = -1;

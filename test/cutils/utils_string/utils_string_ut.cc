@@ -15,6 +15,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <gtest/gtest.h>
 #include "mock.h"
 #include "utils_string.h"
@@ -862,4 +863,79 @@ TEST(utils_string_ut, test_string_split_n)
     ASSERT_STREQ(result[1], "dd:e");
     ASSERT_EQ(result[2], nullptr);
     util_free_array(result);
+}
+
+static std::string util_ut_deep_json(const std::string &prefix, size_t depth)
+{
+    return prefix + std::string(depth, '[');
+}
+
+static int util_ut_check_json_depth(const std::string &json)
+{
+    return util_check_json_depth(json.c_str());
+}
+
+TEST(utils_string_ut, test_util_check_json_depth)
+{
+    ASSERT_EQ(util_check_json_depth(nullptr), -1);
+    ASSERT_EQ(util_check_json_depth(""), 0);
+    ASSERT_EQ(util_check_json_depth("{}"), 0);
+
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("", 1024)), 0);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("", 1025)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("{\"a\":[{\"b\":", 1021)), 0);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("{\"a\":[{\"b\":", 1022)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(std::string(1025, '[') + std::string(1025, ']')), -1);
+}
+
+TEST(utils_string_ut, test_util_check_json_depth_string)
+{
+    ASSERT_EQ(util_check_json_depth("\"[[[[[[[[[[\""), 0);
+    ASSERT_EQ(util_check_json_depth("{\"a\":\"\\\"[[[[\"}"), 0);
+    ASSERT_EQ(util_check_json_depth("\"a\\\\\""), 0);
+}
+
+TEST(utils_string_ut, test_util_check_json_depth_comment)
+{
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("/*\"*/", 1025)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("//\"\n", 1025)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("/* **/", 1025)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("//x\r\n", 1025)), -1);
+
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("/* ", 1025) + " */ {}"), 0);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("// ", 1025) + "\n{}"), 0);
+    ASSERT_EQ(util_ut_check_json_depth("/*/" + std::string(1025, '[')), 0);
+    ASSERT_EQ(util_ut_check_json_depth("//x\r" + std::string(1025, '[')), 0);
+}
+
+TEST(utils_string_ut, test_util_check_json_depth_comment_in_string)
+{
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("\"/*\"", 1025)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("\"//\"\n", 1025)), -1);
+    ASSERT_EQ(util_ut_check_json_depth(util_ut_deep_json("\"\\\"/*\"", 1025)), -1);
+}
+
+static void util_ut_check_json_depth_file(const std::string &content, int expected)
+{
+    char path[] = "/tmp/utils_string_ut_XXXXXX";
+    int fd = -1;
+
+    fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, content.c_str(), content.size()), static_cast<ssize_t>(content.size()));
+    ASSERT_EQ(close(fd), 0);
+    ASSERT_EQ(util_check_json_depth_file(path), expected);
+    ASSERT_EQ(unlink(path), 0);
+}
+
+TEST(utils_string_ut, test_util_check_json_depth_file)
+{
+    ASSERT_EQ(util_check_json_depth_file(nullptr), -1);
+    ASSERT_EQ(util_check_json_depth_file("/nonexistent/utils_string_ut_none"), -1);
+
+    util_ut_check_json_depth_file("{}", 0);
+    util_ut_check_json_depth_file("{\"a\":/*\"*/[1]}", 0);
+    util_ut_check_json_depth_file(std::string(1025, '['), -1);
+    util_ut_check_json_depth_file("/*\"*/" + std::string(1025, '['), -1);
+    util_ut_check_json_depth_file("//\"\n" + std::string(1025, '['), -1);
 }

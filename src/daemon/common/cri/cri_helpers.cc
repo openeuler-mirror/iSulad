@@ -356,6 +356,10 @@ auto GetNetworkPlaneFromPodAnno(const std::map<std::string, std::string> &annota
     cri_pod_network_container *result { nullptr };
     if (iter != annotations.end()) {
         parser_error err = nullptr;
+        if (util_check_json_depth(iter->second.c_str()) != 0) {
+            error.Errorf("pod network annotation json is nested too deep");
+            return nullptr;
+        }
         result = cri_pod_network_container_parse_data(iter->second.c_str(), nullptr, &err);
         if (err != nullptr) {
             error.Errorf("parse pod network json: %s failed: %s", iter->second.c_str(), err);

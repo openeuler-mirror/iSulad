@@ -552,6 +552,13 @@ int lim_add_manifest(struct image_creator *ic, char *path, char *digest, bool mv
         }
     }
 
+    if (util_check_json_depth_file(path) != 0) {
+        ERROR("invalid embedded manifest file %s, unreadable or json nested too deep", path);
+        ret = EINVALIDARGS;
+        isulad_try_set_error_message("Invalid manifest: unreadable or json nested too deep");
+        goto out;
+    }
+
     manifest = embedded_manifest_parse_file(path, 0, &err);
     if (manifest == NULL) {
         ERROR("parse embedded manifest file %s failed", path);

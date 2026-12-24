@@ -76,6 +76,11 @@ static int bandwidth_inject(const char *value, struct runtime_conf *rt)
         return -1;
     }
 
+    if (util_check_json_depth(value) != 0) {
+        ERROR("Annotation json is nested too deep");
+        return -1;
+    }
+
     bwith = cni_bandwidth_entry_parse_data(value, &ctx, &err);
     if (bwith == NULL) {
         ERROR("Failed to parse bandwidth datas from value:%s, err:%s", value, err);
@@ -122,6 +127,11 @@ static int port_mappings_inject(const char *value, struct runtime_conf *rt)
 
     if (value == NULL || rt == NULL) {
         ERROR("Invalid input params");
+        return -1;
+    }
+
+    if (util_check_json_depth(value) != 0) {
+        ERROR("Annotation json is nested too deep");
         return -1;
     }
 
@@ -190,6 +200,11 @@ static int ip_ranges_inject(const char *value, struct runtime_conf *rt)
         return -1;
     }
 
+    if (util_check_json_depth(value) != 0) {
+        ERROR("Annotation json is nested too deep");
+        return -1;
+    }
+
     ip_ranges = cni_ip_ranges_array_container_parse_data(value, &ctx, &err);
     if (err != NULL) {
         ERROR("Failed to parse ip ranges data from value:%s, err:%s", value, err);
@@ -218,6 +233,11 @@ static int aliases_inject(const char *value, struct runtime_conf *rt)
 
     if (value == NULL || rt == NULL) {
         ERROR("Invalid input params");
+        return -1;
+    }
+
+    if (util_check_json_depth(value) != 0) {
+        ERROR("Annotation json is nested too deep");
         return -1;
     }
 

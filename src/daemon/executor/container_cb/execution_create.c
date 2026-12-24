@@ -133,6 +133,12 @@ static host_config *get_host_spec_from_request(const container_create_request *r
     parser_error err = NULL;
     host_config *host_spec = NULL;
 
+    if (request->hostconfig != NULL && util_check_json_depth(request->hostconfig) != 0) {
+        ERROR("Host config json is nested too deep");
+        isulad_set_error_message("Host config json is nested too deep");
+        return NULL;
+    }
+
     host_spec = host_config_parse_data(request->hostconfig, NULL, &err);
     if (host_spec == NULL) {
         ERROR("Failed to parse host config data:%s", err);
@@ -179,6 +185,12 @@ error_out:
 static container_config *get_container_spec_from_request(const container_create_request *request)
 {
     parser_error err = NULL;
+
+    if (request->customconfig != NULL && util_check_json_depth(request->customconfig) != 0) {
+        ERROR("Custom config json is nested too deep");
+        isulad_set_error_message("Custom config json is nested too deep");
+        return NULL;
+    }
 
     container_config *container_spec = container_config_parse_data(request->customconfig, NULL, &err);
     if (container_spec == NULL) {

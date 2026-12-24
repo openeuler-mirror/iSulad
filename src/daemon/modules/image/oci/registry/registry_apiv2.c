@@ -937,6 +937,12 @@ static int select_manifest(char *file, char **content_type, char **digest)
         return -1;
     }
 
+    if (util_check_json_depth_file(file) != 0) {
+        ERROR("Invalid manifest or index %s, unreadable or json nested too deep", file);
+        ret = -1;
+        goto out;
+    }
+
     if (strcmp(*content_type, OCI_INDEX_V1_JSON) == 0) {
         index = oci_image_index_parse_file((const char *)file, NULL, &err);
         if (index == NULL) {

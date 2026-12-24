@@ -1093,6 +1093,12 @@ int merge_seccomp(oci_runtime_spec *oci_spec, const char *seccomp_profile)
     if (strcmp(seccomp_profile, "unconfined") == 0) {
         goto out;
     }
+    if (util_check_json_depth(seccomp_profile) != 0) {
+        ERROR("Invalid seccomp profile, json nested too deep");
+        isulad_set_error_message("Invalid seccomp profile: json nested too deep");
+        ret = -1;
+        goto out;
+    }
     docker_seccomp = docker_seccomp_parse_data((const char *)seccomp_profile, NULL, &err);
     if (docker_seccomp == NULL) {
         ERROR("Failed to parse host config data:%s", err);
