@@ -55,13 +55,14 @@ char *oci_resolve_image_name(const char *name)
     return oci_normalize_image_name(name);
 }
 
-int oci_get_user_conf(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser)
+int oci_get_user_conf(const char *basefs, host_config *hc, const char *userstr,
+                      const oci_runtime_config_linux *config, defs_process_user *puser)
 {
     if (basefs == NULL || puser == NULL || hc == NULL) {
         ERROR("Empty basefs or puser");
         return -1;
     }
-    return get_user_from_image_roofs(basefs, hc, userstr, puser);
+    return get_user_from_image_roofs(basefs, hc, userstr, config, puser);
 }
 
 static int oci_list_all_images(imagetool_images_list *images_list)

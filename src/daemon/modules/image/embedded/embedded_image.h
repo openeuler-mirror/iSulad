@@ -38,7 +38,8 @@ char *embedded_resolve_image_name(const char *image_name);
 
 int embedded_merge_conf(const char *img_name, container_config *container_spec);
 
-int embedded_get_user_conf(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser);
+int embedded_get_user_conf(const char *basefs, host_config *hc, const char *userstr,
+                           const oci_runtime_config_linux *config, defs_process_user *puser);
 
 int embedded_list_images(const im_list_request *request, imagetool_images_list **list);
 

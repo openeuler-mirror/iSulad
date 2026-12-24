@@ -75,7 +75,9 @@ int remote_merge_conf_rf(const char *img_name, container_config *container_spec)
     return 0;
 }
 
-int remote_get_user_conf(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser)
+int remote_get_user_conf(const char *basefs, host_config *hc, const char *userstr,
+                         const oci_runtime_config_linux *config, defs_process_user *puser)
 {
+    (void)config;
     return 0;
 }

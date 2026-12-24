@@ -19,11 +19,13 @@
 
 #include "isula_libutils/oci_image_spec.h"
 #include "isula_libutils/host_config.h"
+#include "isula_libutils/oci_runtime_config_linux.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-int get_user_from_image_roofs(const char *basefs, const host_config *hc, const char *userstr, defs_process_user *puser);
+int get_user_from_image_roofs(const char *basefs, const host_config *hc, const char *userstr,
+                              const oci_runtime_config_linux *config, defs_process_user *puser);
 
 #ifdef __cplusplus
 }

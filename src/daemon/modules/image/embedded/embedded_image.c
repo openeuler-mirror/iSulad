@@ -149,13 +149,14 @@ out:
     return ret;
 }
 
-int embedded_get_user_conf(const char *basefs, host_config *hc, const char *userstr, defs_process_user *puser)
+int embedded_get_user_conf(const char *basefs, host_config *hc, const char *userstr,
+                           const oci_runtime_config_linux *config, defs_process_user *puser)
 {
     if (puser == NULL) {
         ERROR("Empty basefs or puser");
         return -1;
     }
-    return get_user_from_image_roofs("/", hc, userstr, puser);
+    return get_user_from_image_roofs("/", hc, userstr, config, puser);
 }
 
 static int embedded_images_to_imagetool_images(struct db_all_images *all_images, imagetool_images_list *list)
