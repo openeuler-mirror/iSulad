@@ -17,7 +17,6 @@
 #include "utils_pwgr.h"
 
 #include <unistd.h>
-#include <stdint.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <stdio_ext.h>
@@ -132,30 +131,34 @@ static int parse_line_pw(const char delim, char *line, char *buffend, void *vres
 
 static char **hold_string_list(char **line, char *buf_start, char *buf_end, const char terminator)
 {
-    size_t padding = (-(uintptr_t)buf_start) % __alignof__(char *);
     char **result = NULL;
     char **walker = NULL;
-    size_t slots;
 
-    if (buf_start >= buf_end || (size_t)(buf_end - buf_start) <= padding) {
-        return NULL;
-    }
-    buf_start += padding;
-    slots = (size_t)(buf_end - buf_start) / sizeof(char *);
-    if (slots == 0) {
-        return NULL;
-    }
+    // For ultimate space usage, the blank area from buffer which was allocated from stack is used
+    buf_start += __alignof__(char *) - 1;
+    // align the starting position of the buffer to use it as a 2d array
+    buf_start -= (buf_start - (char *)0) % __alignof__(char *);
+    // record the starting position for latter return
     result = (char **)buf_start;
+    // set stop edge for the buffer
     walker = result;
-    while (**line != '\0') {
-        // Reserve one slot for the terminating NULL.
-        if (slots <= 1) {
+
+    for (; walker < (char **)buf_end; ++walker) {
+        if (**line == '\0') {
+            goto out;
+        }
+
+        (void)util_trim_space(*line);
+        hold_string(',', line, walker);
+
+        if ((char *)(walker + 2) > buf_end) {
             return NULL;
         }
-        (void)util_trim_space(*line);
-        hold_string(terminator, line, walker);
-        walker++;
-        slots--;
+    }
+
+out:
+    if ((char *)(walker + 2) > buf_end) {
+        return NULL;
     }
     *walker = NULL;
     return result;
@@ -191,7 +194,8 @@ static int parse_line_gr(const char delim, char *line, char *buffend, void *vres
 
     result->gr_mem = hold_string_list(&line, freebuff, buffend, ',');
     if (result->gr_mem == NULL) {
-        return ERANGE;
+        ERROR("overflow of buffer.");
+        return -1;
     }
 
     return 0;
@@ -249,12 +253,7 @@ static int do_util_line_parser(FILE *stream, void *resbuf, char *buffer, size_t 
             continue;
         }
 
-        ret = cb(delim, walker, buff_end, resbuf);
-        if (ret == ERANGE) {
-            *result = NULL;
-            goto out;
-        }
-        if (ret == 0) {
+        if (cb(delim, walker, buff_end, resbuf) == 0) {
             got = true;
             break;
         }
