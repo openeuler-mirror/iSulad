@@ -67,8 +67,8 @@ struct archive_entry;
 #define WHITEOUT_OPAQUEDIR ".wh..wh..opq"
 
 struct archive_context {
-    int stdin_fd;
-    int stdout_fd;
+    int data_fd;
+    int io_error;
     int stderr_fd;
     pid_t pid;
     char *safe_dir;
@@ -1381,33 +1381,18 @@ static ssize_t pipe_read(void *context, void *buf, size_t len)
     return util_read_nointr(*(int *)context, buf, len);
 }
 
-static ssize_t archive_context_write(const void *context, const void *buf, size_t len)
-{
-    struct archive_context *ctx = (struct archive_context *)context;
-    if (ctx == NULL) {
-        return -1;
-    }
-    if (ctx->stdin_fd >= 0) {
-        return util_write_nointr(ctx->stdin_fd, buf, len);
-    }
-    return 0;
-}
-
 static ssize_t pipe_write(void *context, const void *data, size_t len)
 {
     return util_write_nointr(*(int *)context, data, len);
 }
 
-static ssize_t archive_context_read(void *context, void *buf, size_t len)
+static int archive_pipe(int fds[2], size_t parent_end)
 {
-    struct archive_context *ctx = (struct archive_context *)context;
-    if (ctx == NULL) {
+    if (pipe2(fds, O_CLOEXEC) != 0) {
         return -1;
     }
-    if (ctx->stdout_fd >= 0) {
-        return util_read_nointr(ctx->stdout_fd, buf, len);
-    }
-    return 0;
+    // Leave the child's end blocking for libarchive.
+    return fcntl(fds[parent_end], F_SETFL, O_NONBLOCK);
 }
 
 static int64_t archive_time_ms(void)
@@ -1439,6 +1424,37 @@ static void archive_drain_stderr(struct archive_context *ctx)
     }
 }
 
+// Stderr and interrupted polls never extend the data or child wait deadline.
+static int archive_poll(struct archive_context *ctx, short events, int64_t deadline)
+{
+    struct pollfd fds[] = {
+        { .fd = ctx->data_fd, .events = events },
+        { .fd = ctx->stderr_fd, .events = POLLIN },
+    };
+    int64_t now = archive_time_ms();
+    int remaining;
+
+    if (now < 0) {
+        return -1;
+    }
+    if (now >= deadline) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    remaining = (int)(deadline - now);
+    // Only the exit wait needs periodic waitpid checks.
+    if (events == 0 && remaining > ARCHIVE_WAIT_POLL_MS) {
+        remaining = ARCHIVE_WAIT_POLL_MS;
+    }
+    if (poll(fds, 2, remaining) < 0) {
+        return errno == EINTR ? 0 : -1;
+    }
+    if (fds[1].revents != 0) {
+        archive_drain_stderr(ctx);
+    }
+    return fds[0].revents != 0;
+}
+
 static int archive_wait_for_child(struct archive_context *ctx, int timeout_ms)
 {
     int64_t start = archive_time_ms();
@@ -1448,9 +1464,6 @@ static int archive_wait_for_child(struct archive_context *ctx, int timeout_ms)
         return -1;
     }
     for (;;) {
-        struct pollfd errfd = { .fd = ctx->stderr_fd, .events = POLLIN };
-        int64_t now;
-        int remaining;
         pid_t pid = waitpid(ctx->pid, &status, WNOHANG);
         if (pid > 0) {
             return status;
@@ -1458,24 +1471,8 @@ static int archive_wait_for_child(struct archive_context *ctx, int timeout_ms)
         if (pid < 0 && errno != EINTR) {
             return -1;
         }
-        now = archive_time_ms();
-        if (now < 0) {
+        if (archive_poll(ctx, 0, start + timeout_ms) < 0) {
             return -1;
-        }
-        if (now - start >= timeout_ms) {
-            errno = ETIMEDOUT;
-            return -1;
-        }
-        // Check for exit periodically even if the child closed stderr early.
-        remaining = timeout_ms - (int)(now - start);
-        if (remaining > ARCHIVE_WAIT_POLL_MS) {
-            remaining = ARCHIVE_WAIT_POLL_MS;
-        }
-        if (poll(&errfd, 1, remaining) < 0 && errno != EINTR) {
-            return -1;
-        }
-        if (errfd.revents != 0) {
-            archive_drain_stderr(ctx);
         }
     }
 }
@@ -1489,7 +1486,7 @@ static void *archive_reap_child(void *arg)
     return NULL;
 }
 
-static void archive_handle_wait_error(struct archive_context *ctx, int error)
+static void archive_abort_child(struct archive_context *ctx, int error)
 {
     pid_t pid = ctx->pid;
     pthread_t thread;
@@ -1498,7 +1495,7 @@ static void archive_handle_wait_error(struct archive_context *ctx, int error)
     if (pid <= 0 || error == ECHILD) {
         return;
     }
-    if (error == ETIMEDOUT) {
+    if (error == ETIMEDOUT || ctx->io_error != 0) {
         if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
             SYSERROR("Failed to stop archive child %d", pid);
         }
@@ -1515,6 +1512,69 @@ static void archive_handle_wait_error(struct archive_context *ctx, int error)
             ERROR("Failed to start reaper for archive child %d: %s", pid, strerror(ret));
         }
     }
+}
+
+// One successful read or write starts a fresh idle interval, including short writes.
+static ssize_t archive_transfer(struct archive_context *ctx, void *buf, size_t len, short events)
+{
+    int64_t start;
+    bool writing = events == POLLOUT;
+
+    if (ctx->io_error != 0) {
+        errno = ctx->io_error;
+        return -1;
+    }
+    start = archive_time_ms();
+    while (start >= 0) {
+        ssize_t n;
+        int ready = archive_poll(ctx, events, start + ARCHIVE_TIMEOUT_MS);
+        if (ready < 0) {
+            break;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        n = writing ? write(ctx->data_fd, buf, len) : read(ctx->data_fd, buf, len);
+        if (n > 0 || (!writing && n == 0)) {
+            return n;
+        }
+        if (n == 0) {
+            errno = EIO;
+        }
+        if (errno != EINTR && errno != EAGAIN) {
+            break;
+        }
+    }
+    // The unpacker may finish before consuming the tar padding. Check its exit status on close.
+    if (!writing || errno != EPIPE) {
+        ctx->io_error = errno;
+        close_archive_pipes_fd(&ctx->data_fd, 1);
+        archive_abort_child(ctx, ctx->io_error);
+        errno = ctx->io_error;
+    }
+    return -1;
+}
+
+static ssize_t archive_context_read(void *context, void *buf, size_t len)
+{
+    if (context == NULL) {
+        return -1;
+    }
+    return len == 0 ? 0 : archive_transfer(context, buf, len, POLLIN);
+}
+
+static int archive_context_write(struct archive_context *ctx, char *buf, size_t len)
+{
+    size_t written = 0;
+
+    while (written < len) {
+        ssize_t n = archive_transfer(ctx, buf + written, len - written, POLLOUT);
+        if (n < 0) {
+            return -1;
+        }
+        written += (size_t)n;
+    }
+    return 0;
 }
 
 static void archive_remove_safe_dir(char *safe_dir)
@@ -1545,13 +1605,22 @@ static int archive_context_close(void *context, char **err)
         return 0;
     }
 
-    // Limit only the time spent waiting after the copy stream has closed.
-    close_archive_pipes_fd(&ctx->stdin_fd, 1);
-    close_archive_pipes_fd(&ctx->stdout_fd, 1);
+    close_archive_pipes_fd(&ctx->data_fd, 1);
+    if (ctx->io_error != 0) {
+        // The failed transfer already stopped the child. Do not wait a second time.
+        wait_error = ctx->io_error;
+        if (wait_error == ETIMEDOUT) {
+            format_errorf(err, "Archive pipe timed out after %d seconds without data", ARCHIVE_TIMEOUT_MS / 1000);
+        } else {
+            format_errorf(err, "Archive pipe transfer failed: %s", strerror(wait_error));
+        }
+        ret = -1;
+        goto out;
+    }
     status = archive_wait_for_child(ctx, ARCHIVE_TIMEOUT_MS);
     if (status < 0) {
         wait_error = errno;
-        archive_handle_wait_error(ctx, wait_error);
+        archive_abort_child(ctx, wait_error);
         if (wait_error == ETIMEDOUT) {
             format_errorf(err, "Timed out waiting %d seconds for archive child to exit", ARCHIVE_TIMEOUT_MS / 1000);
         } else {
@@ -1624,12 +1693,8 @@ int archive_chroot_untar_stream(const struct io_read_wrapper *context, const cha
         goto cleanup;
     }
 
-    if (pipe2(pipe_stderr, O_CLOEXEC) != 0 || fcntl(pipe_stderr[0], F_SETFL, O_NONBLOCK) != 0) {
-        SYSERROR("Failed to prepare archive stderr pipe");
-        goto cleanup;
-    }
-    if (pipe(pipe_stream) != 0) {
-        SYSERROR("Failed to create pipe");
+    if (archive_pipe(pipe_stderr, 0) != 0 || archive_pipe(pipe_stream, 1) != 0) {
+        SYSERROR("Failed to prepare archive pipes");
         goto cleanup;
     }
 
@@ -1695,9 +1760,8 @@ child_out:
     pipe_stream[0] = -1;
 
     ctx->pid = pid;
-    ctx->stdin_fd = pipe_stream[1];
+    ctx->data_fd = pipe_stream[1];
     pipe_stream[1] = -1;
-    ctx->stdout_fd = -1;
     ctx->stderr_fd = pipe_stderr[0];
     pipe_stderr[0] = -1;
     ctx->safe_dir = safe_dir;
@@ -1708,14 +1772,10 @@ child_out:
         ERROR("Out of memory");
         goto cleanup;
     }
-    read_len = context->read(context->context, buf, buf_len);
-    while (read_len > 0) {
-        ssize_t writed_len = archive_context_write(ctx, buf, (size_t)read_len);
-        if (writed_len < 0) {
-            SYSDEBUG("Tar may exited");
+    while ((read_len = context->read(context->context, buf, buf_len)) > 0) {
+        if (archive_context_write(ctx, buf, (size_t)read_len) != 0) {
             break;
         }
-        read_len = context->read(context->context, buf, buf_len);
     }
 
     ret = 0;
@@ -1756,12 +1816,8 @@ int archive_chroot_tar_stream(const char *chroot_dir, const char *tar_path, cons
         goto free_out;
     }
 
-    if (pipe2(pipe_stderr, O_CLOEXEC) != 0 || fcntl(pipe_stderr[0], F_SETFL, O_NONBLOCK) != 0) {
-        SYSERROR("Failed to prepare archive stderr pipe");
-        goto free_out;
-    }
-    if (pipe(pipe_stream) != 0) {
-        SYSERROR("Failed to create pipe");
+    if (archive_pipe(pipe_stderr, 0) != 0 || archive_pipe(pipe_stream, 0) != 0) {
+        SYSERROR("Failed to prepare archive pipes");
         goto free_out;
     }
 
@@ -1839,8 +1895,7 @@ child_out:
     close(pipe_stream[1]);
     pipe_stream[1] = -1;
 
-    ctx->stdin_fd = -1;
-    ctx->stdout_fd = pipe_stream[0];
+    ctx->data_fd = pipe_stream[0];
     pipe_stream[0] = -1;
     ctx->stderr_fd = pipe_stderr[0];
     pipe_stderr[0] = -1;

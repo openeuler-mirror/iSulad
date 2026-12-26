@@ -330,7 +330,8 @@ test_cp_numeric_ownership()
     mkdir -p "$src/etc" "$dst" || return 1
     echo 'root:x:12345:23456::/:/bin/sh' > "$src/etc/passwd" || return 1
     echo 'root:x:23456:' > "$src/etc/group" || return 1
-    echo test > "$src/data" || return 1
+    # Exercise multiple pipe transfers and a partial final block in both directions.
+    head -c 1048577 /dev/urandom > "$src/data" || return 1
     chown 12345:23456 "$src/data" || return 1
 
     isula cp "$src/data" "$container:$cpfiles/owned" || return 1
@@ -339,7 +340,7 @@ test_cp_numeric_ownership()
         msg_err "Archive copy changed the numeric owner or group"
         return 1
     fi
-    return 0
+    cmp "$src/data" "$dst/data"
 }
 
 test_cp_invalid()
