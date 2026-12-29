@@ -711,7 +711,9 @@ int util_gzip_compressed(const char *filename, bool *gzip)
 
     f = fopen(filename, "rb");
     if (f == NULL) {
+        int saved_errno = errno;
         SYSERROR("Failed to open file %s", filename);
+        errno = saved_errno;
         return -1;
     }
 

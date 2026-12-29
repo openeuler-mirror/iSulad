@@ -12,24 +12,30 @@
 * Create: 2020-05-14
 * Description: isula load operator implement
 *******************************************************************************/
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "oci_load.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <isula_libutils/auto_cleanup.h>
 #include <isula_libutils/image_manifest_items.h>
 #include <isula_libutils/json_common.h>
 #include <isula_libutils/oci_image_content_descriptor.h>
 #include <isula_libutils/oci_image_manifest.h>
 #include <isula_libutils/oci_image_spec.h>
+#include <linux/fs.h>
+#include <linux/limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <linux/limits.h>
 
 #include "utils.h"
 #include "path.h"
@@ -50,6 +56,7 @@
 #define MANIFEST_BIG_DATA_KEY "manifest"
 #define OCI_SCHEMA_VERSION 2
 #define LOAD_UNPACK_MAX_DEPTH 64
+#define LAYER_FD_PATH_SIZE sizeof("/proc/self/fd/2147483647")
 
 static image_manifest_items_element **load_manifest(const char *fname, size_t *length)
 {
@@ -165,11 +172,6 @@ static void oci_load_free_layer(load_layer_blob_t *l)
         l->diff_id = NULL;
     }
 
-    if (l->compressed_digest != NULL) {
-        free(l->compressed_digest);
-        l->compressed_digest = NULL;
-    }
-
     if (l->fpath != NULL) {
         free(l->fpath);
         l->fpath = NULL;
@@ -212,30 +214,50 @@ static void oci_load_free_image(load_image_t *im)
 
     util_free_array_by_len(im->repo_tags, im->repo_tags_len);
 
-    for (; i < im->layers_len; i++) {
-        oci_load_free_layer(im->layers[i]);
+    if (im->layers != NULL) {
+        for (; i < im->layers_len; i++) {
+            oci_load_free_layer(im->layers[i]);
+        }
+        free(im->layers);
     }
-    free(im->layers);
-    im->layers = NULL;
 
     free_oci_image_manifest(im->manifest);
-
-    free(im->layer_of_hold_refs);
-    im->layer_of_hold_refs = NULL;
-
     free(im);
 }
 
-inline static void do_free_load_image(load_image_t *im)
+// The caller has already acquired the new hold. IDs live until the layer array is freed.
+static int replace_layer_hold(const char **held, const char *id)
 {
+    const char *previous = *held;
+    *held = id;
+    if (previous != NULL && storage_dec_hold_refs(previous) != 0) {
+        ERROR("Failed to release hold on layer %s", previous);
+        return -1;
+    }
+    return 0;
+}
+
+static void do_free_load_image(load_image_t *im, bool rollback)
+{
+    char *load_error = NULL;
+
     if (im == NULL) {
         return;
     }
 
-    if (im->layer_of_hold_refs != NULL && storage_dec_hold_refs(im->layer_of_hold_refs) != 0) {
-        ERROR("decrease hold refs failed for layer %s", im->layer_of_hold_refs);
+    load_error = isula_transfer_ptr(g_isulad_errmsg);
+    // Let storage check other users of the new layers, but keep the last
+    // reused layer held so chain deletion cannot walk into the old prefix.
+    if (im->registered_top != NULL && storage_dec_hold_refs(im->registered_top) != 0) {
+        ERROR("Failed to release hold on layer %s", im->registered_top);
+    } else if (rollback && im->registered_top != NULL && storage_layer_chain_delete(im->registered_top) != 0) {
+        ERROR("Failed to roll back layers for image %s", im->im_id);
     }
-
+    if (im->reused_parent != NULL && storage_dec_hold_refs(im->reused_parent) != 0) {
+        ERROR("Failed to release hold on reused layer %s", im->reused_parent);
+    }
+    DAEMON_CLEAR_ERRMSG();
+    g_isulad_errmsg = load_error;
     oci_load_free_image(im);
 }
 
@@ -303,34 +325,261 @@ out:
     return full_digest;
 }
 
-static int registry_layer_from_tarball(const load_layer_blob_t *layer, const char *id, const char *parent)
+static int layer_fd_path(int fd, char *path, size_t len)
 {
-    int ret = 0;
+    int n = snprintf(path, len, "/proc/self/fd/%d", fd);
+    if (n < 0 || (size_t)n >= len) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
 
-    if (layer == NULL || id == NULL) {
+// Keep the named fallback under the load workdir so even a failed unlink is
+// covered by normal load cleanup and daemon startup cleanup.
+static int open_snapshot_file(const char *workdir)
+{
+    __isula_auto_free char *path = NULL;
+    __isula_auto_close int fd = -1;
+
+#ifdef O_TMPFILE
+    fd = open(workdir, O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd >= 0) {
+        return isula_transfer_fd(fd);
+    }
+#endif
+    path = util_path_join(workdir, "layer-XXXXXX");
+    if (path == NULL) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0 || unlink(path) != 0) {
+        return -1;
+    }
+    return isula_transfer_fd(fd);
+}
+
+static int copy_layer_data(int src, int dst, off_t size)
+{
+    char buf[BUFSIZ];
+
+#ifdef FICLONE
+    // Reflinks share extents until either file is modified. FICLONE is
+    // optional, so a filesystem without clone support can still load images.
+    if (ioctl(dst, FICLONE, src) == 0) {
+        return 0;
+    }
+#endif
+    // Bound the fallback by the size recorded at preflight.
+    while (size > 0) {
+        size_t len = size > (off_t)sizeof(buf) ? sizeof(buf) : (size_t)size;
+        ssize_t n = util_read_nointr(src, buf, len);
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        if (util_write_nointr_in_total(dst, buf, (size_t)n) != n) {
+            return -1;
+        }
+        size -= n;
+    }
+    return 0;
+}
+
+// Only the current layer needs a snapshot. Close its writer before verification.
+static int snapshot_layer(int src, off_t size, const char *workdir, char *fd_path, size_t len)
+{
+    __isula_auto_close int writer = open_snapshot_file(workdir);
+    __isula_auto_close int reader = -1;
+    struct stat st;
+
+    if (writer < 0 || copy_layer_data(src, writer, size) != 0 || fstat(writer, &st) != 0) {
+        return -1;
+    }
+    if (st.st_size != size) {
+        errno = EIO;
+        return -1;
+    }
+    if (fchmod(writer, S_IRUSR) != 0 || layer_fd_path(writer, fd_path, len) != 0) {
+        return -1;
+    }
+    reader = open(fd_path, O_RDONLY | O_CLOEXEC);
+    if (reader < 0 || close(isula_transfer_fd(writer)) != 0 || layer_fd_path(reader, fd_path, len) != 0) {
+        return -1;
+    }
+    return isula_transfer_fd(reader);
+}
+
+static int open_layer_file(const char *path, struct stat *st)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        int saved_errno = errno;
+        SYSERROR("Failed to open layer file %s", path);
+        isulad_try_set_error_message("Failed to open layer file %s: %s", path, strerror(saved_errno));
+        return -1;
+    }
+    if (fstat(fd, st) != 0) {
+        int saved_errno = errno;
+        SYSERROR("Failed to stat layer file %s", path);
+        isulad_try_set_error_message("Failed to stat layer file %s: %s", path, strerror(saved_errno));
+        goto fail;
+    }
+    if (!S_ISREG(st->st_mode)) {
+        ERROR("Layer data file:%s is not a regular file", path);
+        isulad_try_set_error_message("%s is not a regular file", path);
+        goto fail;
+    }
+    return fd;
+
+fail:
+    close(fd);
+    return -1;
+}
+
+static int verify_layer_digest(const char *fd_path, const char *path, const char *expected,
+                               const char *blob_digest, bool *is_gzip)
+{
+    bool gzip = false;
+    __isula_auto_free char *computed = NULL;
+    const char *actual = blob_digest;
+
+    errno = 0;
+    if (util_gzip_compressed(fd_path, &gzip) != 0) {
+        int saved_errno = errno;
+        ERROR("Failed to detect compression for layer %s", path);
+        if (saved_errno == EMFILE || saved_errno == ENFILE) {
+            isulad_try_set_error_message("Failed to read layer %s: %s", path, strerror(saved_errno));
+        } else {
+            isulad_try_set_error_message("Failed to detect compression for layer %s", path);
+        }
+        return -1;
+    }
+    // For gzip, the stored blob digest and the uncompressed DiffID are different.
+    if (gzip || blob_digest == NULL) {
+        computed = gzip ? sha256_full_gzip_digest(fd_path) : sha256_full_file_digest(fd_path);
+        actual = computed;
+    }
+    if (actual == NULL) {
+        ERROR("Failed to calculate DiffID for layer %s", path);
+        isulad_try_set_error_message("Failed to calculate DiffID for layer %s", path);
+        return -1;
+    }
+    if (strcmp(actual, expected) != 0) {
+        ERROR("Invalid DiffID for layer %s: expected %s, got %s", path, expected, actual);
+        isulad_try_set_error_message("Invalid DiffID for layer %s: expected %s, got %s", path, expected, actual);
+        return -1;
+    }
+    if (is_gzip != NULL) {
+        *is_gzip = gzip;
+    }
+    return 0;
+}
+
+static int preflight_layer(load_layer_blob_t *layer, const char *conf_diff_id, bool first_missing)
+{
+    char fd_path[LAYER_FD_PATH_SIZE] = { 0 };
+    struct stat st;
+    __isula_auto_close int fd = -1;
+
+    if (layer == NULL || conf_diff_id == NULL) {
+        ERROR("Invalid input param");
+        return -1;
+    }
+    fd = open_layer_file(layer->fpath, &st);
+    if (fd < 0) {
+        return -1;
+    }
+    // The first missing layer is verified from its snapshot before the first
+    // storage write. Only later layers need a separate up-front digest pass.
+    if (!first_missing) {
+        if (layer_fd_path(fd, fd_path, sizeof(fd_path)) != 0) {
+            isulad_try_set_error_message("Failed to build fd path for layer %s", layer->fpath);
+            return -1;
+        }
+        if (verify_layer_digest(fd_path, layer->fpath, conf_diff_id, NULL, NULL) != 0) {
+            return -1;
+        }
+    }
+    layer->device = st.st_dev;
+    layer->inode = st.st_ino;
+    layer->size = st.st_size;
+    layer->diff_id = util_strdup_s(conf_diff_id);
+    return 0;
+}
+
+static int registry_layer_from_tarball(const load_layer_blob_t *layer, const char *id, const char *parent,
+                                       const char *workdir, oci_image_content_descriptor *descriptor)
+{
+    int ret = -1;
+    int fd;
+    int snapshot;
+    bool gzip = false;
+    __isula_auto_free char *blob_digest = NULL;
+    char fd_path[LAYER_FD_PATH_SIZE] = { 0 };
+    struct stat st;
+    storage_layer_create_opts_t copts = { 0 };
+
+    if (layer == NULL || id == NULL || descriptor == NULL) {
         ERROR("Invalid input params");
         return -1;
     }
 
-    storage_layer_create_opts_t copts = {
-        .parent = parent,
-        .uncompress_digest = layer->diff_id,
-        .compressed_digest = layer->compressed_digest,
-        .writable = false,
-        .layer_data_path = layer->fpath,
-    };
-
-    if (storage_layer_create(id, &copts) != 0) {
-        ERROR("create layer %s failed, parent %s, file %s", id, parent, layer->fpath);
-        ret = -1;
+    fd = open_layer_file(layer->fpath, &st);
+    if (fd < 0) {
+        return -1;
+    }
+    if (st.st_dev != layer->device || st.st_ino != layer->inode || st.st_size != layer->size) {
+        ERROR("Layer file changed before registration: %s", layer->fpath);
+        isulad_try_set_error_message("Layer file changed before registration: %s", layer->fpath);
+        goto out;
+    }
+    snapshot = snapshot_layer(fd, st.st_size, workdir, fd_path, sizeof(fd_path));
+    if (snapshot < 0) {
+        int saved_errno = errno;
+        SYSERROR("Failed to snapshot layer %s", layer->fpath);
+        isulad_try_set_error_message("Failed to snapshot layer %s: %s", layer->fpath, strerror(saved_errno));
+        goto out;
+    }
+    close(fd);
+    fd = snapshot;
+    // Both digests and the storage reader use the same read-only snapshot.
+    blob_digest = sha256_full_file_digest(fd_path);
+    if (blob_digest == NULL) {
+        ERROR("Failed to calculate blob digest for layer %s", layer->fpath);
+        isulad_try_set_error_message("Failed to calculate blob digest for layer %s", layer->fpath);
+        goto out;
+    }
+    if (verify_layer_digest(fd_path, layer->fpath, layer->diff_id, blob_digest, &gzip) != 0) {
         goto out;
     }
 
+    copts.parent = parent;
+    copts.uncompress_digest = layer->diff_id;
+    copts.compressed_digest = blob_digest;
+    copts.writable = false;
+    copts.layer_data_path = fd_path;
+
+    if (storage_layer_create(id, &copts) != 0) {
+        ERROR("create layer %s failed, parent %s, file %s", id, parent, layer->fpath);
+        isulad_try_set_error_message("Failed to register layer %s", id);
+        goto out;
+    }
+    descriptor->digest = isula_transfer_ptr(blob_digest);
+    descriptor->media_type = util_strdup_s(gzip ? MediaTypeDockerSchema2LayerGzip : MediaTypeDockerSchema2Layer);
+    descriptor->size = layer->size;
+    ret = 0;
+
 out:
+    close(fd);
     return ret;
 }
 
-static int oci_load_register_layers(load_image_t *desc)
+static int oci_load_register_layers(load_image_t *desc, const char *workdir)
 {
     int ret = 0;
     size_t i = 0;
@@ -361,16 +610,13 @@ static int oci_load_register_layers(load_image_t *desc)
             continue;
         }
 
-        if (registry_layer_from_tarball(desc->layers[i], id, parent) != 0) {
+        if (registry_layer_from_tarball(desc->layers[i], id, parent, workdir, desc->manifest->layers[i]) != 0) {
             ERROR("Registry layer:%s from local tarball failed", desc->layers[i]->fpath);
             ret = -1;
             goto out;
         }
 
-        free(desc->layer_of_hold_refs);
-        desc->layer_of_hold_refs = util_strdup_s(id);
-        if (parent != NULL && storage_dec_hold_refs(parent) != 0) {
-            ERROR("decrease hold refs failed for layer %s", parent);
+        if (replace_layer_hold(&desc->registered_top, id) != 0) {
             ret = -1;
             goto out;
         }
@@ -582,7 +828,7 @@ out:
     return ret;
 }
 
-static int oci_load_register_image(load_image_t *desc, const char *dst_tag)
+static int oci_load_register_image(load_image_t *desc, const char *dst_tag, const char *workdir)
 {
     int ret = 0;
     bool image_created = false;
@@ -592,7 +838,7 @@ static int oci_load_register_image(load_image_t *desc, const char *dst_tag)
         return -1;
     }
 
-    if (oci_load_register_layers(desc) != 0) {
+    if (oci_load_register_layers(desc, workdir) != 0) {
         ERROR("registry layers failed");
         ret = -1;
         goto out;
@@ -637,54 +883,6 @@ out:
     return ret;
 }
 
-static int check_and_set_digest_from_tarball(load_layer_blob_t *layer, const char *conf_diff_id)
-{
-    int ret = 0;
-    bool gzip = false;
-
-    if (layer == NULL || conf_diff_id == NULL) {
-        ERROR("Invalid input param");
-        return -1;
-    }
-
-    if (!util_file_exists(layer->fpath)) {
-        ERROR("Layer data file:%s is not exist", layer->fpath);
-        isulad_try_set_error_message("%s no such file", layer->fpath);
-        ret = -1;
-        goto out;
-    }
-
-    layer->alread_exist = false;
-    layer->diff_id = oci_calc_diffid(layer->fpath);
-    if (layer->diff_id == NULL) {
-        ERROR("Calc layer:%s diff id failed", layer->fpath);
-        ret = -1;
-        goto out;
-    }
-
-    if (util_gzip_compressed(layer->fpath, &gzip) != 0) {
-        ERROR("Judge layer file gzip attr err");
-        ret = -1;
-        goto out;
-    }
-
-    layer->compressed_digest = gzip ? sha256_full_file_digest(layer->fpath) : util_strdup_s(layer->diff_id);
-    if (layer->compressed_digest == NULL) {
-        ERROR("Calc layer %s compressed digest failed", layer->fpath);
-        ret = -1;
-        goto out;
-    }
-
-    if (strcmp(layer->diff_id, conf_diff_id) != 0) {
-        ERROR("invalid diff id for layer:%s: expected %s, got %s", layer->chain_id, conf_diff_id, layer->diff_id);
-        ret = -1;
-        goto out;
-    }
-
-out:
-    return ret;
-}
-
 static int oci_load_set_layers_info(load_image_t *im, const image_manifest_items_element *manifest, const char *dstdir)
 {
     int ret = 0;
@@ -692,26 +890,23 @@ static int oci_load_set_layers_info(load_image_t *im, const image_manifest_items
     oci_image_spec *conf = NULL;
     char *parent_chain_id_sha256 = "";
     char *id = NULL;
-    char *parent_chain_id = NULL;
-    // exist_flag is used to mark whether a non-existent layer has been encountered during this layer reuse process.
-    // 1.exist_flag is true if the layers are currently reusable;
-    // 2.exist_flag is false if encounter an uncreated layer that cannot be reused
-    // Prevent concurrent competition between the creation layer function
-    // and the reuse layer function on the im -> layer_of_hold_refs variable
-    bool exist_flag = true;
+    // Reuse a contiguous prefix so a concurrent creation cannot replace the
+    // hold on our parent after the first missing layer.
+    bool can_reuse = true;
 
     if (im == NULL || manifest == NULL || dstdir == NULL) {
         ERROR("Invalid input params image or manifest is null");
         return -1;
     }
 
-    im->layers_len = manifest->layers_len;
-    im->layers = util_common_calloc_s(sizeof(load_layer_blob_t *) * manifest->layers_len);
+    im->layers = util_smart_calloc_s(sizeof(load_layer_blob_t *), manifest->layers_len);
     if (im->layers == NULL) {
         ERROR("Calloc memory failed");
+        isulad_try_set_error_message("Failed to allocate image layers");
         ret = -1;
         goto out;
     }
+    im->layers_len = manifest->layers_len;
 
     conf = load_image_config(im->config_fpath);
     if (conf == NULL || conf->rootfs == NULL) {
@@ -780,11 +975,8 @@ static int oci_load_set_layers_info(load_image_t *im, const image_manifest_items
             goto out;
         }
 
-        if (exist_flag && storage_inc_hold_refs(id) == 0) {
-            free(im->layer_of_hold_refs);
-            im->layer_of_hold_refs = util_strdup_s(id);
-            if (parent_chain_id != NULL && storage_dec_hold_refs(parent_chain_id) != 0) {
-                ERROR("Decrease hold refs failed for layer with chain id:%s", parent_chain_id);
+        if (can_reuse && storage_inc_hold_refs(id) == 0) {
+            if (replace_layer_hold(&im->reused_parent, id) != 0) {
                 ret = -1;
                 goto out;
             }
@@ -796,16 +988,15 @@ static int oci_load_set_layers_info(load_image_t *im, const image_manifest_items
                 goto out;
             }
             im->layers[i]->alread_exist = true;
-            parent_chain_id = id;
             continue;
         }
 
-        exist_flag = false;
-        if (check_and_set_digest_from_tarball(im->layers[i], conf->rootfs->diff_ids[i]) != 0) {
-            ERROR("Check layer digest failed");
+        if (preflight_layer(im->layers[i], conf->rootfs->diff_ids[i], can_reuse) != 0) {
+            ERROR("Preflight failed for layer %zu", i);
             ret = -1;
             goto out;
         }
+        can_reuse = false;
     }
 
 out:
@@ -879,39 +1070,61 @@ out:
     free(config_fpath);
     free(image_digest);
     if (ret != 0) {
-        oci_load_free_image(im);
+        do_free_load_image(im, true);
         return NULL;
     }
     return im;
 }
 
-static int64_t get_layer_size_from_storage(char *chain_id_pre)
+// Older layer records lack compressed_size. A full archive can supply it only
+// when the blob matches. Incremental archives may omit the reused file entirely.
+static int64_t legacy_blob_size(const char *path, const char *digest)
 {
-    char *id = NULL;
-    struct layer *l = NULL;
-    int64_t size = 0;
+    __isula_auto_close int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    char fd_path[LAYER_FD_PATH_SIZE] = { 0 };
+    struct stat st;
 
-    if (chain_id_pre == NULL) {
-        ERROR("Invalid input param");
-        return -1;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        layer_fd_path(fd, fd_path, sizeof(fd_path)) != 0 || !sha256_valid_digest_file(fd_path, digest)) {
+        return 0;
     }
+    return st.st_size;
+}
 
-    id = oci_image_id_from_digest(chain_id_pre);
+static int set_reused_layer_descriptor(const load_layer_blob_t *layer, oci_image_content_descriptor *descriptor)
+{
+    const char *id = oci_image_id_from_digest(layer->chain_id);
+    struct layer *stored = NULL;
+    const char *digest = NULL;
+    bool gzip = false;
+
     if (id == NULL) {
-        ERROR("Get chain id failed from value:%s", chain_id_pre);
+        return -1;
+    }
+    stored = storage_layer_get(id);
+    if (stored == NULL || stored->compress_size < 0) {
+        ERROR("Failed to get metadata for stored layer %s", id);
+        free_layer(stored);
         return -1;
     }
 
-    l = storage_layer_get(id);
-    if (l == NULL) {
-        ERROR("Layer with chain id:%s is not exist in store", id);
-        return -1;
+    // For tar and gzip layers a plain blob has the same digest as the DiffID.
+    if (stored->compressed_digest != NULL && util_valid_digest(stored->compressed_digest)) {
+        digest = stored->compressed_digest;
+        descriptor->size = stored->compress_size;
+    } else {
+        // A stored size without its blob digest may describe a different encoding.
+        digest = layer->diff_id;
+        descriptor->size = 0;
     }
-
-    size = l->compress_size;
-
-    free_layer(l);
-    return size;
+    gzip = strcmp(digest, layer->diff_id) != 0;
+    descriptor->digest = util_strdup_s(digest);
+    descriptor->media_type = util_strdup_s(gzip ? MediaTypeDockerSchema2LayerGzip : MediaTypeDockerSchema2Layer);
+    free_layer(stored);
+    if (descriptor->size == 0) {
+        descriptor->size = legacy_blob_size(layer->fpath, descriptor->digest);
+    }
+    return 0;
 }
 
 static int oci_load_set_manifest_info(load_image_t *im)
@@ -967,25 +1180,11 @@ static int oci_load_set_manifest_info(load_image_t *im)
             goto out;
         }
 
-        im->manifest->layers[i]->media_type = util_strdup_s(MediaTypeDockerSchema2LayerGzip);
-        im->manifest->layers[i]->digest = util_strdup_s(im->layers[i]->diff_id);
-
-        if (im->layers[i]->alread_exist) {
-            size = get_layer_size_from_storage(im->layers[i]->chain_id);
-            if (size < 0) {
-                ERROR("Get image layer:%s size error from local store", im->layers[i]->chain_id);
-                ret = -1;
-                goto out;
-            }
-        } else {
-            size = util_file_size(im->layers[i]->fpath);
-            if (size < 0) {
-                ERROR("Calc image layer %s size error", im->layers[i]->fpath);
-                ret = -1;
-                goto out;
-            }
+        // New descriptors are completed from the verified snapshots during registration.
+        if (im->layers[i]->alread_exist && set_reused_layer_descriptor(im->layers[i], im->manifest->layers[i]) != 0) {
+            ret = -1;
+            goto out;
         }
-        im->manifest->layers[i]->size = size;
     }
 
 out:
@@ -1213,6 +1412,7 @@ int oci_do_load(const im_load_request *request)
     size_t manifest_len = 0;
     load_image_t *im = NULL;
     char *digest = NULL;
+    char *workdir = NULL;
     char *dstdir = NULL;
     char *err = NULL;
     char *root_dir = NULL;
@@ -1222,9 +1422,17 @@ int oci_do_load(const im_load_request *request)
         return -1;
     }
 
-    dstdir = oci_load_path_create();
-    if (dstdir == NULL) {
-        ERROR("create temporary direcory failed");
+    // The private staging area and unpacked data share a filesystem and a cleanup scope.
+    workdir = oci_load_path_create();
+    if (workdir == NULL) {
+        ERROR("Failed to create load directory");
+        ret = -1;
+        goto out;
+    }
+    dstdir = util_path_join(workdir, "unpacked");
+    if (dstdir == NULL || mkdir(dstdir, TEMP_DIRECTORY_MODE) != 0) {
+        SYSERROR("Failed to create unpack directory in %s", workdir);
+        isulad_try_set_error_message("Failed to create unpack directory in %s", workdir);
         ret = -1;
         goto out;
     }
@@ -1308,14 +1516,14 @@ int oci_do_load(const im_load_request *request)
         }
 
         im->manifest_digest = util_strdup_s(digest);
-        if (oci_load_register_image(im, request->tag) != 0) {
+        if (oci_load_register_image(im, request->tag, workdir) != 0) {
             ERROR("error register image %s to store", im->im_id);
             isulad_try_set_error_message("error register image %s to store", im->im_id);
             ret = -1;
             goto out;
         }
 
-        do_free_load_image(im);
+        do_free_load_image(im, false);
         im = NULL;
     }
 
@@ -1332,15 +1540,16 @@ out:
         free(manifest);
     }
 
-    do_free_load_image(im);
+    do_free_load_image(im, ret != 0);
 
     if (reader.close != NULL) {
         reader.close(reader.context, NULL);
     }
 
-    if (util_recursive_rmdir(dstdir, 0)) {
-        WARN("failed to remove directory %s", dstdir);
+    if (workdir != NULL && util_recursive_rmdir(workdir, 0) != 0) {
+        WARN("failed to remove directory %s", workdir);
     }
+    free(workdir);
     free(dstdir);
     free(err);
     free(root_dir);

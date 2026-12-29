@@ -16,6 +16,7 @@
 #define DAEMON_MODULES_IMAGE_OCI_OCI_LOAD_H
 
 #include <stddef.h>
+#include <sys/types.h>
 
 #include "image_api.h"
 #include "isula_libutils/image_manifest_items.h"
@@ -31,11 +32,13 @@ extern "C" {
 typedef struct {
     // uncompressed_digest
     char *diff_id;
-    // compressed digest
-    char *compressed_digest;
     // with "sha256:" prefix
     char *chain_id;
     char *fpath;
+    // Metadata from preflight. Registration verifies the file again before use.
+    dev_t device;
+    ino_t inode;
+    off_t size;
     // layer already exist in storage
     bool alread_exist;
 } load_layer_blob_t;
@@ -52,7 +55,9 @@ typedef struct {
     char *manifest_digest;
     types_timestamp_t create_time;
     oci_image_manifest *manifest;
-    char *layer_of_hold_refs;
+    // Borrowed IDs in layers[]. Keep the reused parent held across rollback.
+    const char *reused_parent;
+    const char *registered_top;
 } load_image_t;
 
 int oci_do_load(const im_load_request *request);

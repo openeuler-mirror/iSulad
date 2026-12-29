@@ -156,7 +156,7 @@ int storage_inc_hold_refs(const char *layer_id)
 int storage_dec_hold_refs(const char *layer_id)
 {
     if (g_storage_mock != nullptr) {
-        return g_storage_mock->StorageIncHoldRefs(layer_id);
+        return g_storage_mock->StorageDecHoldRefs(layer_id);
     }
     return -1;
 }
