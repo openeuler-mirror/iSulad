@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <limits.h>
 #include <dirent.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -862,9 +863,16 @@ static int apply_diff(layer_t *l, const struct io_read_wrapper *diff)
 {
     int64_t size = 0;
     int ret = 0;
+    struct stat st;
 
     if (diff == NULL) {
         return 0;
+    }
+
+    // tar-split counts extracted file contents. A reused layer's manifest
+    // needs the byte length of the original blob, including tar headers.
+    if (diff->context != NULL && fstat(*(int *)diff->context, &st) == 0 && S_ISREG(st.st_mode)) {
+        l->slayer->compressed_size = st.st_size;
     }
 
     ret = graphdriver_apply_diff(l->slayer->id, diff);
@@ -875,7 +883,7 @@ static int apply_diff(layer_t *l, const struct io_read_wrapper *diff)
     // uncompress digest get from up caller
     ret = make_tar_split_file(l->slayer->id, diff, &size);
 
-    INFO("Apply layer get size: %ld", size);
+    INFO("Apply layer get size: %" PRId64, size);
     l->slayer->diff_size = size;
 
 out:
