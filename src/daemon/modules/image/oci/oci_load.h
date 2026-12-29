@@ -48,7 +48,11 @@ typedef struct {
     size_t layers_len;
     char **repo_tags;
     size_t repo_tags_len;
+    // path of the pinned config descriptor (/proc/self/fd/<config_fd>),
+    // valid only while config_fd is open
     char *config_fpath;
+    // pinned descriptor of the verified config file, held until load ends
+    int config_fd;
     char *im_id;
     char *im_digest;
     char *manifest_fpath;

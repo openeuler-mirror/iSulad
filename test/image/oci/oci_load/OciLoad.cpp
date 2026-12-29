@@ -31,8 +31,22 @@ constexpr size_t K_DEFAULT_LAYER_COUNT = 2;
 static std::string g_layerDir;
 static size_t g_layerCount = K_DEFAULT_LAYER_COUNT;
 
-enum class LoadFault { NONE, LAYER_ARRAY, SNAPSHOT_WRITE };
+enum class LoadFault { NONE, LAYER_ARRAY, SNAPSHOT_WRITE, CONFIG_DIGEST, CONFIG_MISMATCH };
 static LoadFault g_fault = LoadFault::NONE;
+
+extern "C" char *LoadConfigDigest(char *config)
+{
+    if (g_fault == LoadFault::CONFIG_DIGEST) {
+        g_fault = LoadFault::NONE;
+        return nullptr;
+    }
+    if (g_fault == LoadFault::CONFIG_MISMATCH) {
+        g_fault = LoadFault::NONE;
+        char other[] = "{}";
+        return sha256_full_digest_str(other);
+    }
+    return sha256_full_digest_str(config);
+}
 
 extern "C" void *LoadSmartCalloc(size_t unit, size_t count)
 {
@@ -137,6 +151,19 @@ protected:
         int64_t size = 0;
     };
 
+    void ReuseImage(std::string &top)
+    {
+        ON_CALL(storage, StorageImgCreate(_, _, _, _))
+            .WillByDefault([&top](const char *, const char *parent, const char *, storage_img_create_options *opts) {
+                const auto expected = util_to_timestamp_from_str("2024-01-01T00:00:00Z");
+                EXPECT_EQ(0, util_types_timestamp_cmp(&expected, opts->create_time));
+                top = parent;
+                return -1;
+            });
+        ON_CALL(storage, StorageGetImgTopLayer(_))
+            .WillByDefault([&top](const char *) { return util_strdup_s(top.c_str()); });
+    }
+
     void CaptureManifest()
     {
         constexpr size_t kBigDataValueIndex = 2;
@@ -227,6 +254,80 @@ protected:
         EXPECT_NE(std::string::npos, std::string(g_isulad_errmsg).find(reason));
     }
 };
+
+TEST_F(OciLoad, ConfigCheckFailurePrecedesRegistration)
+{
+    struct layer parent {};
+    EXPECT_CALL(storage, StorageIncHoldRefs(_)).WillOnce(Return(0)).WillOnce(Return(-1));
+    EXPECT_CALL(storage, StorageLayerGet(_)).WillOnce(Return(&parent));
+    EXPECT_CALL(storage, StorageDecHoldRefs(_)).WillOnce(Return(0));
+    EXPECT_CALL(storage, StorageLayerCreate(_, _)).Times(0);
+    EXPECT_CALL(storage, StorageLayerChainDelete(_)).Times(0);
+    EXPECT_CALL(storage, StorageImgCreate(_, _, _, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgAddName(_, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgSetBigData(_, _, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgDelete(_, _)).Times(0);
+    g_fault = LoadFault::CONFIG_DIGEST;
+    EXPECT_NE(0, Load());
+}
+
+TEST_F(OciLoad, ConfigMismatchStopsBeforeNewLayers)
+{
+    EXPECT_CALL(storage, StorageLayerCreate(_, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgCreate(_, _, _, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgAddName(_, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgSetBigData(_, _, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgDelete(_, _)).Times(0);
+    g_fault = LoadFault::CONFIG_MISMATCH;
+    EXPECT_NE(0, Load());
+    ASSERT_NE(nullptr, g_isulad_errmsg);
+    EXPECT_NE(std::string::npos, std::string(g_isulad_errmsg).find("Config digest mismatch"));
+}
+
+TEST_F(OciLoad, ReimportKeepsExistingImageOnConfigWriteFailure)
+{
+    std::string top;
+    ReuseImage(top);
+    EXPECT_CALL(storage, StorageImgSetBigData(_, testing::StrNe("manifest"), _)).WillOnce(Return(-1));
+    EXPECT_CALL(storage, StorageImgDelete(_, _)).Times(0);
+    EXPECT_NE(0, Load());
+    EXPECT_FALSE(top.empty());
+}
+
+TEST_F(OciLoad, NewImageRolledBackOnConfigWriteFailure)
+{
+    EXPECT_CALL(storage, StorageImgCreate(_, _, _, _)).WillOnce(Return(0));
+    EXPECT_CALL(storage, StorageImgSetBigData(_, testing::StrNe("manifest"), _)).WillOnce(Return(-1));
+    EXPECT_CALL(storage, StorageImgDelete(_, true)).WillOnce(Return(0));
+    EXPECT_NE(0, Load());
+}
+
+TEST_F(OciLoad, NewImageRolledBackOnTagFailure)
+{
+    EXPECT_CALL(storage, StorageImgCreate(_, _, _, _)).WillOnce(Return(0));
+    EXPECT_CALL(storage, StorageImgAddName(_, _)).WillOnce(Return(-1));
+    EXPECT_CALL(storage, StorageImgSetBigData(_, _, _)).Times(0);
+    EXPECT_CALL(storage, StorageImgDelete(_, true)).WillOnce(Return(0));
+    EXPECT_NE(0, Load());
+}
+
+TEST_F(OciLoad, ReimportStoresConfigMatchingImageId)
+{
+    std::string top;
+    ReuseImage(top);
+    EXPECT_CALL(storage, StorageImgSetBigData(_, testing::StrNe("manifest"), _))
+        .WillOnce([](const char *id, const char *key, const char *value) {
+            std::string config(value);
+            std::unique_ptr<char, decltype(&free)> digest(sha256_full_digest_str(&config[0]), free);
+            EXPECT_STREQ(digest.get(), key);
+            EXPECT_EQ(std::string("sha256:") + id, key);
+            return 0;
+        });
+    EXPECT_CALL(storage, StorageImgSetBigData(_, testing::StrEq("manifest"), _)).WillOnce(Return(0));
+    EXPECT_CALL(storage, StorageImgDelete(_, _)).Times(0);
+    EXPECT_EQ(0, Load());
+    EXPECT_FALSE(top.empty());
+}
 
 TEST_F(OciLoad, StorageReadsVerifiedSnapshot)
 {
