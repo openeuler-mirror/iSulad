@@ -38,6 +38,108 @@ const int MAX_BUF_LEN = 256;
 const int MAX_HTTP_HEADER_POOL = 8;
 const int SESSION_CAPABILITY = 300;
 const int MAX_SESSION_NUM = 128;
+
+/*
+ * The websocket service runs on a single lws thread shared by every
+ * exec/attach session. The stdin pipe is created with O_NONBLOCK, so writing
+ * to a pipe whose reader is missing or stuck must not be retried forever
+ * (util_write_nointr_in_total busy-waits on EAGAIN and would hang all
+ * streams). Bound the retry budget instead of blocking the shared service
+ * thread. Any write progress resets the budget, and the budget is large
+ * enough to keep up with a briefly back-pressured (slow but alive) reader,
+ * so ordinary slow stdin consumption keeps its data.
+ *
+ * stdin is a continuous byte stream: a frame that could not be delivered in
+ * full within the budget must never be skipped while later frames still go
+ * through, otherwise the consumer receives two unrelated chunks spliced
+ * together (a hole in the middle of the stream). Therefore both failure
+ * kinds terminate that session's stdin channel: a fully dropped frame only
+ * truncates the tail of the stream and a partially written frame is reported
+ * as truncated, and in both cases the pipe write end is closed so the
+ * container side sees EOF and later frames are rejected instead of being
+ * appended to a corrupted stream.
+ */
+const int WS_STDIN_EAGAIN_RETRY_INTERVAL_US = 10 * 1000; // 10ms per retry
+const int WS_STDIN_EAGAIN_MAX_RETRIES = 5;               // ~50ms bound in total
+const int WS_STDIN_FRAME_WRITTEN = 0;
+const int WS_STDIN_FRAME_DROPPED = -1;
+const int WS_STDIN_FRAME_TRUNCATED = -2;
+
+int WsWriteStdinFrame(int fd, const char *data, size_t len)
+{
+    size_t nwritten = 0;
+    int retries = 0;
+
+    while (nwritten < len) {
+        ssize_t nret = write(fd, data + nwritten, len - nwritten);
+        if (nret >= 0) {
+            nwritten += static_cast<size_t>(nret);
+            retries = 0; // progress: the reader is alive, reset the budget
+            continue;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // give a briefly back-pressured reader a bounded chance to
+            // drain the pipe, but never busy-wait on a missing or stuck
+            // reader
+            if (retries++ >= WS_STDIN_EAGAIN_MAX_RETRIES) {
+                return (nwritten == 0) ? WS_STDIN_FRAME_DROPPED : WS_STDIN_FRAME_TRUNCATED;
+            }
+            util_usleep_nointerupt(WS_STDIN_EAGAIN_RETRY_INTERVAL_US);
+            continue;
+        }
+        // EPIPE/EBADF: the reader is gone
+        return (nwritten == 0) ? WS_STDIN_FRAME_DROPPED : WS_STDIN_FRAME_TRUNCATED;
+    }
+
+    return WS_STDIN_FRAME_WRITTEN;
+}
+
+// A truncated stdin frame means the byte stream can no longer be trusted;
+// close the pipe write end so the container side sees EOF and later frames
+// are dropped instead of being appended to a corrupted stream.
+void CloseSessionStdinPipe(SessionData *session)
+{
+    if (session->pipes.at(1) >= 0) {
+        close(session->pipes.at(1));
+        session->pipes.at(1) = -1;
+    }
+}
+
+// Write one stdin frame to the session pipe and keep the stdin byte stream
+// consistent: once a stdin channel was closed after a failed frame, any
+// later frame is rejected instead of being appended to a truncated stream.
+// Return true when this call terminated the stdin channel of the session.
+bool WriteStdinFrameToSession(SessionData *session, int socketID, const char *frame, size_t len)
+{
+    int wret;
+
+    if (session->pipes.at(1) < 0) {
+        DEBUG("Stdin channel of socket %d already closed, drop frame with length %zu", socketID, len);
+        return false;
+    }
+
+    wret = WsWriteStdinFrame(session->pipes.at(1), frame, len);
+    if (wret == WS_STDIN_FRAME_WRITTEN) {
+        return false;
+    }
+    if (wret == WS_STDIN_FRAME_DROPPED) {
+        ERROR("Stdin pipe of socket %d is not drained in time, drop stdin frame with length %zu "
+              "and close stdin channel", socketID, len);
+        WsWriteErrorToClient(session, "stdin frame dropped: pipe not drained in time, stdin channel closed");
+    } else {
+        ERROR("Stdin pipe of socket %d blocked after partial write of %zu bytes, close stdin channel",
+              socketID, len);
+        WsWriteErrorToClient(session, "stdin frame truncated: pipe blocked after partial write, stdin channel closed");
+    }
+    // Let the client tell a truncated stdin apart from a normally terminated
+    // one: notify once through the error channel before the pipe is closed,
+    // so a plain EOF on stdin always means the stream ended intact.
+    CloseSessionStdinPipe(session);
+    return true;
+}
 }; // namespace
 
 WebsocketServer *WebsocketServer::GetInstance() noexcept
@@ -432,44 +534,52 @@ int WebsocketServer::ResizeTerminal(int socketID, const char *jsonData, size_t l
     return ret;
 }
 
-void WebsocketServer::Receive(int socketID, void *in, size_t len, bool complete)
+// Return true when a failed stdin write terminated the stdin channel in this
+// call and an error-channel notice was queued for the client.
+bool WebsocketServer::Receive(int socketID, const char *in, size_t len, bool complete)
 {
     auto it = m_wsis.find(socketID);
+    bool stdinTerminated = false;
+
     if (it == m_wsis.end()) {
         ERROR("Invailed websocket session!");
-        return;
+        return false;
     }
 
     if (!it->second->IsStdinComplete()) {
         DEBUG("Receive remaning stdin data with length %zu", len);
-        // Too much data may cause error 'resource temporarily unavaliable' by using 'write'
-        if (util_write_nointr_in_total(m_wsis[socketID]->pipes.at(1), static_cast<char *>(in), len) < 0) {
-            SYSERROR("Sub write over!");
-        }
+        // bounded non-blocking write: never hang the shared lws thread on a
+        // pipe without a reader; a frame that could not be delivered in
+        // full terminates this stdin channel to keep the byte stream
+        // consistent
+        stdinTerminated = WriteStdinFrameToSession(m_wsis[socketID], socketID, in, len);
         goto out;
     }
 
-    if (*static_cast<char *>(in) == WebsocketChannel::RESIZECHANNEL) {
-        if (ResizeTerminal(socketID, static_cast<char *>(in) + 1, len, it->second->containerID, it->second->suffix) != 0) {
+    if (*in == WebsocketChannel::RESIZECHANNEL) {
+        if (ResizeTerminal(socketID, in + 1, len, it->second->containerID, it->second->suffix) != 0) {
             ERROR("Failed to resize terminal tty");
         }
         if (!complete) {
             ERROR("Resize data too long");
         }
-        return;
+        return false;
     }
 
-    if (*static_cast<char *>(in) == WebsocketChannel::STDINCHANNEL) {
-        if (util_write_nointr_in_total(m_wsis[socketID]->pipes.at(1), static_cast<char *>(in) + 1, len - 1) < 0) {
-            SYSERROR("Sub write over!");
-        }
+    if (*in == WebsocketChannel::STDINCHANNEL) {
+        // bounded non-blocking write: never hang the shared lws thread on a
+        // pipe without a reader; a frame that could not be delivered in
+        // full terminates this stdin channel to keep the byte stream
+        // consistent
+        stdinTerminated = WriteStdinFrameToSession(m_wsis[socketID], socketID, in + 1, len - 1);
         goto out;
     }
 
-    ERROR("Invalid data: %s", static_cast<char *>(in));
+    ERROR("Invalid data: %s", in);
 
 out:
     it->second->SetStdinComplete(complete);
+    return stdinTerminated;
 }
 
 int WebsocketServer::Callback(struct lws *wsi, enum lws_callback_reasons reason, void *user, void *in, size_t len)
@@ -530,8 +640,12 @@ int WebsocketServer::Callback(struct lws *wsi, enum lws_callback_reasons reason,
         case LWS_CALLBACK_RECEIVE: {
                 ReadGuard<RWMutex> lock(m_mutex);
                 size_t bytesLen = lws_remaining_packet_payload(wsi);
-                WebsocketServer::GetInstance()->Receive(lws_get_socket_fd(wsi), static_cast<char *>(in),
-                                                        len, bytesLen == 0);
+                if (WebsocketServer::GetInstance()->Receive(lws_get_socket_fd(wsi), static_cast<const char *>(in),
+                                                            len, bytesLen == 0)) {
+                    // a failed stdin write terminated the stdin channel and queued a
+                    // single error-channel notice for the client: ask lws to flush it
+                    lws_callback_on_writable(wsi);
+                }
             }
             break;
         case LWS_CALLBACK_CLOSED: {

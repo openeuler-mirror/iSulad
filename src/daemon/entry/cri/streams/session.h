@@ -51,6 +51,7 @@ struct SessionData {
 
 ssize_t WsWriteStdoutToClient(void *context, const void *data, size_t len);
 ssize_t WsWriteStderrToClient(void *context, const void *data, size_t len);
+void WsWriteErrorToClient(SessionData *session, const char *msg);
 ssize_t WsDoNotWriteStdoutToClient(void *context, const void *data, size_t len);
 ssize_t WsDoNotWriteStderrToClient(void *context, const void *data, size_t len);
 int closeWsConnect(void *context, char **err);
