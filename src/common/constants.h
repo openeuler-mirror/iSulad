@@ -178,6 +178,17 @@ extern "C" {
 
 #ifdef ENABLE_NETWORK
 #define MAX_NETWORK_CONFIG_FILE_COUNT 1024
+
+/* upper bound of port mappings a single container may publish to the host */
+#define MAX_CONTAINER_PORT_MAPPINGS_NUM 1024
+#endif
+
+#ifdef ENABLE_NATIVE_NETWORK
+/* container annotation recording that the client requested --publish-all:
+ * image ExposedPorts are only published to the host with random host ports
+ * when this annotation is set to "true". the host_config schema has no
+ * publish_all field, so the flag is carried through the container config. */
+#define HOST_PUBLISH_ALL_ANNOTATION "host.publish.all"
 #endif
 
 /* RUNPATH is defined by -DRUNPATH=$value when execute cmake, default is "/var/run" */

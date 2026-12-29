@@ -295,3 +295,5 @@ Show only network-related parameters.
 | -P, --publish-all | Publish all exposed ports to random ports |
 
 **Note: The --publish/-p parameter is only applicable when the --network/--net parameter is set to the bridge network mode. In other modes like host or none, this parameter will be disregarded, and port mapping as configured will not be realized.**
+
+**Note: Ports declared with `EXPOSE` in the image are metadata only. They are published to random host ports only when `-P/--publish-all` is specified, and `-p/--publish` publishes only the specified ports. Without either option no port is published to the host. `-P/--publish-all` is passed to the daemon as the container annotation `host.publish.all=true`, so the annotation shows up in the output of `isula inspect`. A single container can publish at most 1024 port mappings, and starting it fails with "Too many port mappings to publish" beyond that limit.**

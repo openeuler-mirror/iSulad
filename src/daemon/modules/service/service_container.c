@@ -1050,7 +1050,7 @@ int start_container(container_t *cont, const char *console_fifos[], bool reset_r
         }
 
         if (!util_post_setup_network(cont->hostconfig->user_remap) && prepare_native_network(cont) != 0) {
-            isulad_set_error_message("Failed to prepare container network.");
+            isulad_try_set_error_message("Failed to prepare container network.");
             ERROR("Failed to prepare container network");
             ret = -1;
             goto out;

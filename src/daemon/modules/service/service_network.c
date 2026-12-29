@@ -25,6 +25,7 @@
 #include "err_msg.h"
 #include "namespace.h"
 #include "path.h"
+#include "constants.h"
 
 #define SHORT_ID_SPACE (12 + 1)
 
@@ -396,6 +397,24 @@ static int do_merge_expose_ports(defs_map_string_object *exposed, map_t *port_se
     return 0;
 }
 
+// whether the client asked to publish image exposed ports to random host ports
+static bool publish_all_requested(const container_config *cont_spec)
+{
+    size_t i;
+
+    if (cont_spec == NULL || cont_spec->annotations == NULL) {
+        return false;
+    }
+
+    for (i = 0; i < cont_spec->annotations->len; i++) {
+        if (strcmp(cont_spec->annotations->keys[i], HOST_PUBLISH_ALL_ANNOTATION) == 0) {
+            return strcmp(cont_spec->annotations->values[i], "true") == 0;
+        }
+    }
+
+    return false;
+}
+
 // parse exposed_ports and portbindings to cni portmapping json
 static int do_set_portmapping_for_setup(const host_config *hostconfig, const container_config *cont_spec,
                                         network_api_conf *config, cni_anno_port_mappings_container **merged_ports)
@@ -404,6 +423,8 @@ static int do_set_portmapping_for_setup(const host_config *hostconfig, const con
     size_t i;
     cni_anno_port_mappings_container *cni_ports = NULL;
     size_t cni_ports_max_len = 0;
+    size_t host_len = 0;
+    bool publish_all = false;
     // string --> bool
     map_t *port_set = NULL;
     struct parser_context ctx = { OPT_GEN_SIMPLIFY, 0 };
@@ -416,12 +437,26 @@ static int do_set_portmapping_for_setup(const host_config *hostconfig, const con
         return 0;
     }
 
+    publish_all = publish_all_requested(cont_spec);
+    /*
+     * ExposedPorts declared by the image are metadata only unless the client
+     * explicitly asked to publish them (--publish-all); without that gate a
+     * mere image author could silently expose services on the host. Explicit
+     * -p port bindings are always honored below.
+     */
+    if (hostconfig->port_bindings == NULL && !publish_all) {
+        DEBUG("skip publishing exposed ports without publish-all");
+        return 0;
+    }
+
     cni_ports = util_common_calloc_s(sizeof(cni_anno_port_mappings_container));
     if (cni_ports == NULL) {
         ERROR("Out of memory");
         return -1;
     }
-    cni_ports_max_len = cont_spec->exposed_ports->len;
+    if (publish_all) {
+        cni_ports_max_len = cont_spec->exposed_ports->len;
+    }
 
     port_set = map_new(MAP_STR_BOOL, MAP_DEFAULT_CMP_FUNC, MAP_DEFAULT_FREE_FUNC);
     if (port_set == NULL) {
@@ -451,9 +486,22 @@ static int do_set_portmapping_for_setup(const host_config *hostconfig, const con
 
     if (hostconfig->port_bindings != NULL) {
         for (i = 0; i < hostconfig->port_bindings->len; i++) {
+            host_len = hostconfig->port_bindings->values[i]->element->host_len;
             // port_bindings every key add to exposed ports, so we need decrease 1
-            cni_ports_max_len += hostconfig->port_bindings->values[i]->element->host_len - 1;
+            if (publish_all && host_len > 0) {
+                host_len--;
+            }
+            cni_ports_max_len += host_len;
         }
+    }
+
+    // bound the port mappings a single container may publish to the host
+    if (cni_ports_max_len > MAX_CONTAINER_PORT_MAPPINGS_NUM) {
+        ERROR("Too many port mappings to publish, the limit is %d", MAX_CONTAINER_PORT_MAPPINGS_NUM);
+        isulad_set_error_message("Too many port mappings to publish, the limit is %d",
+                                 MAX_CONTAINER_PORT_MAPPINGS_NUM);
+        ret = -1;
+        goto out;
     }
 
     cni_ports->items = util_smart_calloc_s(sizeof(cni_anno_port_mappings_element *), cni_ports_max_len);
@@ -469,9 +517,14 @@ static int do_set_portmapping_for_setup(const host_config *hostconfig, const con
         goto out;
     }
 
-    ret = do_merge_expose_ports(cont_spec->exposed_ports, port_set, &validate, cni_ports);
-    if (ret != 0) {
-        goto out;
+    if (publish_all) {
+        ret = do_merge_expose_ports(cont_spec->exposed_ports, port_set, &validate, cni_ports);
+        if (ret != 0) {
+            goto out;
+        }
+    } else {
+        DEBUG("image exposed ports are metadata only without publish-all, skip publishing");
+        ret = 0;
     }
 
     cni_portmap_str = cni_anno_port_mappings_container_generate_json(cni_ports, &ctx, &jerr);

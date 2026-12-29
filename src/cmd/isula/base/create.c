@@ -593,9 +593,23 @@ static void request_pack_custom_health_check(const struct client_arguments *args
 
 static int request_pack_custom_annotations(const struct client_arguments *args, isula_container_config_t *conf)
 {
+#ifdef ENABLE_NATIVE_NETWORK
+    /*
+     * ExposedPorts declared by the image are only published to the host with
+     * an explicit --publish-all. The host_config schema has no publish_all
+     * field, so carry the flag to the daemon through the container config
+     * annotations, mirroring the --annotations channel.
+     */
+    const bool publish_all = args->custom_conf.publish_all;
+
+    if (args->annotations == NULL && !publish_all) {
+        return 0;
+    }
+#else
     if (args->annotations == NULL) {
         return 0;
     }
+#endif
 
     conf->annotations = util_common_calloc_s(sizeof(json_map_string_string));
     if (conf->annotations == NULL) {
@@ -603,10 +617,29 @@ static int request_pack_custom_annotations(const struct client_arguments *args, 
         return -1;
     }
 
-    if (dup_json_map_string_string(args->annotations, conf->annotations) != 0) {
-        COMMAND_ERROR("Failed to dup map");
+    if (args->annotations != NULL) {
+        size_t i;
+
+        for (i = 0; i < args->annotations->len; i++) {
+#ifdef ENABLE_NATIVE_NETWORK
+            if (publish_all && strcmp(args->annotations->keys[i], HOST_PUBLISH_ALL_ANNOTATION) == 0) {
+                continue;
+            }
+#endif
+            if (append_json_map_string_string(conf->annotations, args->annotations->keys[i],
+                                              args->annotations->values[i]) != 0) {
+                COMMAND_ERROR("Failed to dup map");
+                return -1;
+            }
+        }
+    }
+
+#ifdef ENABLE_NATIVE_NETWORK
+    if (publish_all && append_json_map_string_string(conf->annotations, HOST_PUBLISH_ALL_ANNOTATION, "true") != 0) {
+        COMMAND_ERROR("Failed to append publish-all annotation");
         return -1;
     }
+#endif
 
     return 0;
 }

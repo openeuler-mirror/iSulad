@@ -294,3 +294,5 @@ isula run [OPTIONS] ROOTFS|IMAGE [COMMAND] [ARG...]
 | -P, --publish-all | 将所有的exposed端口映射到主机上的随机端口 |
 
 **注意：当使用 --network/--net 参数将容器加入 bridge 网络时，--publish/-p 参数才会生效并按指定的端口映射规则工作。在其他网络模式下，如 host 或 none 等，--publish/-p 参数将被忽略，无法实现预期的端口映射功能。**
+
+**注意：镜像中通过 `EXPOSE` 声明的端口只是元数据。只有指定 `-P/--publish-all` 时，这些端口才会被映射到主机上的随机端口；`-p/--publish` 只映射指定的端口。两者都不指定时，容器端口不会映射到主机。`-P/--publish-all` 会以容器注解 `host.publish.all=true` 的形式传递给守护进程，因此可以在 `isula inspect` 的输出中看到该注解。单个容器最多映射 1024 个端口，超过该限制时容器启动失败，并提示 "Too many port mappings to publish"。**
