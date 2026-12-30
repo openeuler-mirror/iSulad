@@ -263,6 +263,86 @@ static int do_set_default_log_path_for_json_file(const char *id, const char *roo
     return 0;
 }
 
+// The shim always renames the active file to .1, even with max-file=1.
+// Older files can be renamed up to .<max-file - 1>.
+static size_t log_rotation_suffix_len(const json_map_string_string *annotations)
+{
+    size_t i;
+    int max_files = 1;
+    size_t len = sizeof(".1") - 1;
+
+    for (i = 0; i < annotations->len; i++) {
+        if (strcmp(annotations->keys[i], CONTAINER_LOG_CONFIG_KEY_ROTATE) == 0) {
+            int count = 0;
+            if (util_safe_int(annotations->values[i], &count) == 0 && count > 0) {
+                max_files = count;
+            }
+        }
+    }
+    for (int index = max_files - 1; index >= 10; index /= 10) {
+        len++;
+    }
+    return len;
+}
+
+// Keep custom log files in a dedicated directory, separate from container state.
+static int clean_log_console_file_opt(const char *id, const char *root, json_map_string_string *annotations)
+{
+    size_t i;
+    int nret = 0;
+    const char *value = NULL;
+    size_t suffix_len = log_rotation_suffix_len(annotations);
+    char logs_dir[PATH_MAX] = { 0 };
+    char full_path[PATH_MAX] = { 0 };
+
+    for (i = 0; i < annotations->len; i++) {
+        if (strcmp(annotations->keys[i], CONTAINER_LOG_CONFIG_KEY_FILE) != 0) {
+            continue;
+        }
+        value = annotations->values[i];
+        if (value == NULL || strcmp(value, "none") == 0) {
+            continue;
+        }
+        // Accept leading ./ components without allowing subdirectories.
+        while (value[0] == '.' && value[1] == '/') {
+            value += 1 + strspn(value + 1, "/");
+        }
+        if (value[0] == '\0' || strcmp(value, ".") == 0 || strcmp(value, "..") == 0 ||
+            strchr(value, '/') != NULL) {
+            ERROR("Invalid container log file option %s", annotations->values[i]);
+            isulad_set_error_message("Invalid container log file: %s, expected a single file name",
+                                     annotations->values[i]);
+            return -1;
+        }
+        if (strlen(value) > NAME_MAX - suffix_len) {
+            isulad_set_error_message("Container log file name exceeds %zu bytes after reserving space for rotation",
+                                     NAME_MAX - suffix_len);
+            return -1;
+        }
+        nret = snprintf(logs_dir, sizeof(logs_dir), "%s/%s/logs", root, id);
+        if (nret < 0 || (size_t)nret >= sizeof(logs_dir)) {
+            ERROR("Container log directory path of container %s is too long", id);
+            isulad_set_error_message("Container log file %s is too long", value);
+            return -1;
+        }
+        nret = snprintf(full_path, sizeof(full_path), "%s/%s", logs_dir, value);
+        if (nret < 0 || (size_t)nret >= sizeof(full_path) - suffix_len) {
+            ERROR("Container log file path of container %s is too long", id);
+            isulad_set_error_message("Container log file path %s is too long for rotation", value);
+            return -1;
+        }
+        if (util_mkdir_p(logs_dir, CONFIG_DIRECTORY_MODE) != 0) {
+            SYSERROR("Failed to create container log directory '%s'", logs_dir);
+            isulad_set_error_message("Failed to create container log directory for container %s", id);
+            return -1;
+        }
+        free(annotations->values[i]);
+        annotations->values[i] = util_strdup_s(full_path);
+    }
+
+    return 0;
+}
+
 int syslog_tag_parser(const char *tag, map_t *tag_maps, char **parsed)
 {
     char *tmp_tag = NULL;
@@ -387,7 +467,8 @@ static int do_set_default_container_log_opts(bool set_file, bool set_rotate, boo
         return -1;
     }
     if (set_file) {
-        return 0;
+        // The effective rotation count is known after merging daemon and container options.
+        return clean_log_console_file_opt(id, root, spec->annotations);
     }
     return do_set_default_log_path_for_json_file(id, root, spec);
 }

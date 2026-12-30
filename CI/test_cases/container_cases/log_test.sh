@@ -201,11 +201,38 @@ function do_test_json_file_helper()
     return $TC_RET_T
 }
 
+function check_log_filename_limit()
+{
+    local opts=(--runtime "$1" --log-driver=json-file --log-opt="max-file=$2")
+    local name cid output
+    printf -v name '%0*d' "$3" 0
+
+    if cid=$(isula create "${opts[@]}" --annotation "log.console.file=$name" busybox sh); then
+        isula rm "$cid" || TC_RET_T=$((TC_RET_T + 1))
+    else
+        msg_err "Failed to create container with a $3-byte log file name and max-file=$2"
+        TC_RET_T=$((TC_RET_T + 1))
+    fi
+
+    if output=$(isula create "${opts[@]}" --annotation "log.console.file=${name}x" busybox sh 2>&1); then
+        msg_err "Accepted a log file name too long for rotation with max-file=$2"
+        TC_RET_T=$((TC_RET_T + 1))
+        isula rm "$output"
+    elif [[ "$output" != *"Container log file name exceeds"* ]]; then
+        msg_err "Unexpected create error: $output"
+        TC_RET_T=$((TC_RET_T + 1))
+    fi
+}
+
 function do_test_container_log()
 {
     msg_info "this is $0 do_test"
     cat /etc/isulad/daemon.json
     ps aux | grep -i isulad
+
+    # With NAME_MAX=255, the last rotation suffix grows from .9 to .10.
+    check_log_filename_limit "$1" 10 253
+    check_log_filename_limit "$1" 11 252
 
     cid=`isula run -tid --log-driver=json-file --runtime $1 busybox sh`
     if [ $? -ne 0 ]; then
