@@ -12,9 +12,14 @@
  * Create: 2017-11-22
  * Description: provide container network callback function definition
  ********************************************************************************/
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "execution_network.h"
 
+#include <fcntl.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
 #include <isula_libutils/container_config.h>
@@ -30,6 +35,7 @@
 #include "isulad_config.h"
 #endif
 #include "utils.h"
+#include "buffer.h"
 #include "container_api.h"
 #include "namespace.h"
 #include "path.h"
@@ -40,677 +46,670 @@
 #include "network_namespace.h"
 #include "utils_network.h"
 
-static int write_hostname_to_file(const char *rootfs, const char *hostname)
+#define NETWORK_FIELD_DELIMS " \t\r\n"
+
+// A non-NULL write_error permits a read-only fallback for an existing hostname.
+// The caller must check the saved error before attempting a write.
+static int open_network_file_at(int dirfd, const char *name, int flags, mode_t mode, int *write_error)
 {
-    int ret = 0;
-    char *file_path = NULL;
-    char *tmp = NULL;
-    char sbuf[MAX_HOST_NAME_LEN] = { 0 };
+    const int safe_flags = O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+    int fd = openat(dirfd, name, flags | safe_flags, mode);
 
-    if (hostname == NULL) {
-        goto out;
-    }
-
-    if (util_realpath_in_scope(rootfs, "/etc/hostname", &file_path) < 0) {
-        SYSERROR("Failed to get real path '/etc/hostname' under rootfs '%s'", rootfs);
-        isulad_set_error_message("Failed to get real path '/etc/hostname' under rootfs '%s'", rootfs);
-        goto out;
-    }
-
-    if (util_file_exists(file_path) && util_file2str(file_path, sbuf, sizeof(sbuf)) > 0) {
-        tmp = util_strdup_s(sbuf);
-        (void)util_trim_newline(tmp);
-        tmp = util_trim_space(tmp);
-        if (strcmp("", tmp) != 0 && strcmp("localhost", tmp) != 0) {
-            goto out;
+    if (write_error != NULL) {
+        *write_error = 0;
+        if (fd < 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) {
+            *write_error = errno;
+            fd = openat(dirfd, name, O_RDONLY | safe_flags);
+            if (fd < 0) {
+                errno = *write_error;
+            }
         }
     }
-
-    ret = util_write_file(file_path, hostname, strlen(hostname), NETWORK_MOUNT_FILE_MODE);
-    if (ret) {
-        SYSERROR("Failed to write %s.", file_path);
-        isulad_set_error_message("Failed to write %s.", file_path);
-        goto out;
-    }
-
-out:
-    free(tmp);
-    free(file_path);
-    return ret;
+    return fd;
 }
 
-static int fopen_network(FILE **fp, char **file_path, const char *rootfs, const char *filename)
+// Resolve each component relative to its parent directory without following symlinks below rootfs.
+// On success the caller owns the regular file descriptor.
+static int open_under_rootfs_nofollow(const char *rootfs, const char *relpath, int flags, mode_t mode,
+                                      struct stat *info, int *write_error)
 {
-    int64_t size = 0;
-
-    if (util_realpath_in_scope(rootfs, filename, file_path) < 0) {
-        SYSERROR("Failed to get real path '%s' under rootfs '%s'", filename, rootfs);
-        isulad_set_error_message("Failed to get real path '%s' under rootfs '%s'", filename, rootfs);
-        return -1;
-    }
-
-    size = util_file_size(*file_path);
-    if (size > REGULAR_FILE_SIZE) {
-        ERROR("Target file '%s', size exceed limit: %lld", *file_path, REGULAR_FILE_SIZE);
-        return -1;
-    }
-
-    *fp = util_fopen(*file_path, "a+");
-    if (*fp == NULL) {
-        SYSERROR("Failed to open %s.", *file_path);
-        isulad_set_error_message("Failed to open %s.", *file_path);
-        return -1;
-    }
-    return 0;
-}
-
-static int get_content_and_hosts_map(FILE *fp, char **content, json_map_string_bool *hosts_map)
-{
-    int ret = 0;
-    size_t length = 0;
-    char *pline = NULL;
-    char *tmp = NULL;
-    char *host_name = NULL;
-    char *host_ip = NULL;
+    int fd = -1;
+    int cur = -1;
+    int saved_errno;
+    char *copy = NULL;
     char *saveptr = NULL;
+    char *token = NULL;
+    struct stat st;
 
-    while (getline(&pline, &length, fp) != -1) {
-        char *tmp_str = NULL;
-        char host_key[MAX_BUFFER_SIZE] = { 0 };
-        if (pline == NULL) {
-            ERROR("get hosts content failed");
-            return -1;
-        }
-        if (pline[0] == '#') {
-            tmp = util_string_append(pline, *content);
-            free(*content);
-            *content = tmp;
-            continue;
-        }
-        tmp_str = util_strdup_s(pline);
-        if (tmp_str == NULL) {
-            ERROR("Out of memory");
-            ret = -1;
+    if (rootfs == NULL || relpath == NULL) {
+        ERROR("Invalid input arguments");
+        return -1;
+    }
+
+    cur = open(rootfs, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (cur < 0) {
+        goto open_error;
+    }
+    copy = strdup(relpath);
+    if (copy == NULL) {
+        goto open_error;
+    }
+
+    token = strtok_r(copy, "/", &saveptr);
+    for (;;) {
+        char *next = NULL;
+        int subfd;
+
+        if (token == NULL || strcmp(token, ".") == 0 || strcmp(token, "..") == 0) {
+            ERROR("Invalid relative path '%s' under rootfs '%s'", relpath, rootfs);
+            isulad_set_error_message("Invalid network file path %s", relpath);
             goto out;
         }
-        util_trim_newline(tmp_str);
-        host_ip = strtok_r(tmp_str, " ", &saveptr);
-        host_name = strtok_r(NULL, " ", &saveptr);
-        if (host_ip != NULL && host_name != NULL) {
-            int nret = snprintf(host_key, sizeof(host_key), "%s:%s", host_ip, host_name);
-            if ((size_t)nret >= sizeof(host_key) || nret < 0) {
-                free(tmp_str);
-                ERROR("Out of memory");
-                ret = -1;
-                goto out;
-            }
-            if (append_json_map_string_bool(hosts_map, host_key, true)) {
-                free(tmp_str);
-                ERROR("append data to hosts map failed");
-                ret = -1;
-                goto out;
-            }
-            tmp = util_string_append(pline, *content);
-            free(*content);
-            *content = tmp;
-        }
-        free(tmp_str);
-    }
-
-out:
-    free(pline);
-    return ret;
-}
-
-static int write_content_to_file(const char *file_path, const char *content)
-{
-    int ret = 0;
-
-    if (content != NULL) {
-        ret = util_write_file(file_path, content, strlen(content), NETWORK_MOUNT_FILE_MODE);
-        if (ret != 0) {
-            SYSERROR("Failed to write file %s.", file_path);
-            isulad_set_error_message("Failed to write file %s.", file_path);
-            return ret;
-        }
-    }
-    return ret;
-}
-
-static bool is_exist_in_map(const char *key, const json_map_string_bool *map)
-{
-    bool is_exist = false;
-    size_t j;
-
-    for (j = 0; j < map->len; j++) {
-        if (strcmp(key, map->keys[j]) == 0) {
-            is_exist = true;
+        next = strtok_r(NULL, "/", &saveptr);
+        if (next == NULL) {
             break;
         }
+        subfd = openat(cur, token, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (subfd < 0) {
+            goto open_error;
+        }
+        close(cur);
+        cur = subfd;
+        token = next;
     }
 
-    return is_exist;
+    fd = open_network_file_at(cur, token, flags, mode, write_error);
+    if (fd < 0) {
+        goto open_error;
+    }
+    if (fstat(fd, &st) != 0) {
+        saved_errno = errno;
+        SYSERROR("Failed to stat %s", relpath);
+        isulad_set_error_message("Failed to stat %s: %s", relpath, strerror(saved_errno));
+    } else if (!S_ISREG(st.st_mode)) {
+        ERROR("'%s' under rootfs '%s' is not a regular file", relpath, rootfs);
+        isulad_set_error_message("%s is not a regular file", relpath);
+    } else {
+        if (info != NULL) {
+            *info = st;
+        }
+        goto out;
+    }
+    close(fd);
+    fd = -1;
+    goto out;
+
+open_error:
+    saved_errno = errno;
+    SYSERROR("Failed to open '%s' under rootfs '%s'", relpath, rootfs);
+    isulad_set_error_message("Failed to open %s: %s", relpath, strerror(saved_errno));
+out:
+    if (cur >= 0) {
+        close(cur);
+    }
+    free(copy);
+    return fd;
 }
 
-static int merge_hosts_content(const host_config *host_spec, char **content, json_map_string_bool *hosts_map)
+// rewrite the whole file through an already opened fd, so a path swapped in
+// by a symlink race can not redirect the write to another file
+static int write_content_to_fd(int fd, const char *filename, const char *content)
+{
+    size_t len = 0;
+    size_t done = 0;
+    int saved_errno;
+
+    if (content == NULL || content[0] == '\0') {
+        return 0;
+    }
+    len = strlen(content);
+    if (ftruncate(fd, 0) != 0) {
+        saved_errno = errno;
+        SYSERROR("Failed to truncate %s", filename);
+        isulad_set_error_message("Failed to truncate %s: %s", filename, strerror(saved_errno));
+        return -1;
+    }
+
+    while (done < len) {
+        ssize_t nwritten = pwrite(fd, content + done, len - done, (off_t)done);
+        if (nwritten < 0 && errno == EINTR) {
+            continue;
+        }
+        if (nwritten <= 0) {
+            saved_errno = nwritten == 0 ? EIO : errno;
+            ERROR("Failed to write %s: %s", filename, strerror(saved_errno));
+            isulad_set_error_message("Failed to write %s: %s", filename, strerror(saved_errno));
+            return -1;
+        }
+        done += (size_t)nwritten;
+    }
+
+    return 0;
+}
+
+static int report_network_close_error(const char *filename)
+{
+    int saved_errno = errno;
+
+    SYSERROR("Failed to close %s", filename);
+    isulad_try_set_error_message("Failed to close %s: %s", filename, strerror(saved_errno));
+    return -1;
+}
+
+struct network_file {
+    const char *path;
+    int fd;
+    FILE *stream;
+    struct stat info;
+    Buffer *content;
+    bool modified;
+};
+
+static int prepare_hostname(struct network_file *file, const char *rootfs, const char *hostname, bool remap)
+{
+    int write_error = 0;
+    size_t used = 0;
+    char sbuf[MAX_HOST_NAME_LEN + 1] = { 0 };
+
+    if (hostname == NULL || hostname[0] == '\0') {
+        if (!remap) {
+            return 0;
+        }
+        file->fd = open_under_rootfs_nofollow(rootfs, file->path, O_RDONLY, 0, &file->info, NULL);
+        return file->fd < 0 ? -1 : 0;
+    }
+
+    file->fd = open_under_rootfs_nofollow(rootfs, file->path, O_RDWR | O_CREAT, NETWORK_MOUNT_FILE_MODE,
+                                         &file->info, &write_error);
+    if (file->fd < 0) {
+        return -1;
+    }
+
+    // One extra byte distinguishes a complete maximum-length entry from a prefix.
+    while (used < sizeof(sbuf)) {
+        ssize_t nread = util_read_nointr(file->fd, sbuf + used, sizeof(sbuf) - used);
+        if (nread < 0) {
+            int saved_errno = errno;
+            SYSERROR("Failed to read /etc/hostname under rootfs '%s'", rootfs);
+            isulad_set_error_message("Failed to read /etc/hostname: %s", strerror(saved_errno));
+            return -1;
+        }
+        if (nread == 0) {
+            break;
+        }
+        used += (size_t)nread;
+    }
+    if (used == sizeof(sbuf) || memchr(sbuf, '\0', used) != NULL) {
+        return 0;
+    }
+    util_trim_newline(sbuf);
+    (void)util_trim_space(sbuf);
+    if (sbuf[0] == '\0' || strcmp("localhost", sbuf) == 0) {
+        if (write_error != 0) {
+            isulad_set_error_message("Failed to open /etc/hostname for writing: %s", strerror(write_error));
+            return -1;
+        }
+        file->content = buffer_alloc(strlen(hostname) + 1);
+        if (file->content == NULL || buffer_append(file->content, hostname, strlen(hostname)) != 0) {
+            isulad_try_set_error_message("Failed to prepare %s", file->path);
+            return -1;
+        }
+        file->modified = true;
+    }
+    return 0;
+}
+
+static int fopen_network(struct network_file *file, const char *rootfs)
+{
+    int fd = -1;
+    const char *filename = file->path;
+
+    // Match util_fopen("a+") creation permissions, without O_APPEND for pwrite.
+    fd = open_under_rootfs_nofollow(rootfs, filename, O_RDWR | O_CREAT, 0666, &file->info, NULL);
+    if (fd < 0) {
+        isulad_try_set_error_message("Failed to open '%s' under rootfs '%s'", filename, rootfs);
+        return -1;
+    }
+
+    if (file->info.st_size > REGULAR_FILE_SIZE) {
+        ERROR("Target file '%s', size exceed limit: %lld", filename, REGULAR_FILE_SIZE);
+        isulad_set_error_message("Target file '%s', size exceed limit: %lld", filename, REGULAR_FILE_SIZE);
+        close(fd);
+        return -1;
+    }
+
+    file->content = buffer_alloc((size_t)file->info.st_size + 1);
+    if (file->content == NULL) {
+        isulad_set_error_message("Failed to allocate buffer for %s", filename);
+        close(fd);
+        return -1;
+    }
+    // fclose owns the original close-on-exec descriptor after fdopen succeeds.
+    file->stream = fdopen(fd, "r+");
+    if (file->stream == NULL) {
+        int saved_errno = errno;
+        SYSERROR("Failed to open %s.", filename);
+        isulad_set_error_message("Failed to open %s: %s", filename, strerror(saved_errno));
+        close(fd);
+        return -1;
+    }
+    return 0;
+}
+
+static int check_network_read(FILE *fp, const char *filename)
+{
+    int saved_errno = errno;
+
+    if (feof(fp) && !ferror(fp)) {
+        return 0;
+    }
+    if (saved_errno == 0) {
+        saved_errno = EIO;
+    }
+    ERROR("Failed to read %s: %s", filename, strerror(saved_errno));
+    isulad_set_error_message("Failed to read %s: %s", filename, strerror(saved_errno));
+    return -1;
+}
+
+// Retain the file verbatim and index only requested entries. Appending to a growing
+// buffer avoids copying the entire file for every input line.
+static int append_network_content(struct network_file *file, const char *text)
+{
+    size_t len = strlen(text);
+
+    if (len > REGULAR_FILE_SIZE - buffer_strlen(file->content)) {
+        isulad_set_error_message("Merged file '%s' exceeds the size limit: %lld", file->path, REGULAR_FILE_SIZE);
+        return -1;
+    }
+    return buffer_append(file->content, text, len);
+}
+
+static int ensure_network_newline(struct network_file *file)
+{
+    size_t len = buffer_strlen(file->content);
+
+    if (len != 0 && file->content->contents[len - 1] != '\n') {
+        return append_network_content(file, "\n");
+    }
+    return 0;
+}
+
+// The value records whether a requested entry already occurs in the input.
+static int request_entry(json_map_string_bool *entries, const char *key)
 {
     size_t i;
-    char *tmp = NULL;
-    char *saveptr = NULL;
+
+    if (key == NULL || key[0] == '\0') {
+        return -1;
+    }
+    for (i = 0; i < entries->len; i++) {
+        if (strcmp(key, entries->keys[i]) == 0) {
+            return 0;
+        }
+    }
+    return append_json_map_string_bool(entries, key, false);
+}
+
+// Return true only for the first match of a requested entry.
+static bool mark_present(json_map_string_bool *entries, const char *key)
+{
+    size_t i;
+
+    for (i = 0; i < entries->len; i++) {
+        if (strcmp(key, entries->keys[i]) == 0) {
+            bool first = !entries->values[i];
+            entries->values[i] = true;
+            return first;
+        }
+    }
+    return false;
+}
+
+static int append_missing_lines(struct network_file *file, const json_map_string_bool *entries, const char *prefix)
+{
+    size_t i;
+
+    for (i = 0; i < entries->len; i++) {
+        if (entries->values[i]) {
+            continue;
+        }
+        if (ensure_network_newline(file) != 0 || append_network_content(file, prefix) != 0 ||
+            append_network_content(file, entries->keys[i]) != 0 || append_network_content(file, "\n") != 0) {
+            return -1;
+        }
+        file->modified = true;
+    }
+    return 0;
+}
+
+static int request_hosts(const host_config *host_spec, json_map_string_bool *entries)
+{
+    size_t i;
 
     for (i = 0; i < host_spec->extra_hosts_len; i++) {
-        char *host_name = NULL;
-        char *host_ip = NULL;
-        char *hosts = NULL;
-        char host_key[MAX_BUFFER_SIZE] = { 0 };
-        hosts = util_strdup_s(host_spec->extra_hosts[i]);
-        if (hosts == NULL) {
-            ERROR("Out of memory");
+        const char *host = host_spec->extra_hosts[i];
+        const char *sep = host == NULL ? NULL : strchr(host, ':');
+        char key[MAX_BUFFER_SIZE];
+        int nret;
+
+        if (sep == NULL || sep == host || sep[1] == '\0' || (size_t)(sep - host) >= sizeof(key)) {
+            ERROR("Invalid extra host at index %zu", i);
             return -1;
         }
-        host_name = strtok_r(hosts, ":", &saveptr);
-        host_ip = strtok_r(NULL, ":", &saveptr);
-        if (host_name == NULL || host_ip == NULL) {
-            free(hosts);
-            ERROR("extra host '%s' format error.", host_spec->extra_hosts[i]);
+        nret = snprintf(key, sizeof(key), "%s %.*s", sep + 1, (int)(sep - host), host);
+        if (nret < 0 || (size_t)nret >= sizeof(key) || request_entry(entries, key) != 0) {
             return -1;
-        }
-        int nret = snprintf(host_key, sizeof(host_key), "%s:%s", host_ip, host_name);
-        if ((size_t)nret >= sizeof(host_key) || nret < 0) {
-            free(hosts);
-            ERROR("Out of memory");
-            return -1;
-        }
-        if (!is_exist_in_map(host_key, hosts_map)) {
-            tmp = util_string_append(host_ip, *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append(" ", *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append(host_name, *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append("\n", *content);
-            free(*content);
-            *content = tmp;
-            if (append_json_map_string_bool(hosts_map, host_key, true)) {
-                free(hosts);
-                ERROR("append data to hosts map failed");
-                return -1;
-            }
-        }
-        free(hosts);
-    }
-    return 0;
-}
-
-static int merge_hosts(const host_config *host_spec, const char *rootfs)
-{
-    int ret = 0;
-    char *content = NULL;
-    char *file_path = NULL;
-    FILE *fp = NULL;
-    json_map_string_bool *hosts_map = NULL;
-
-    hosts_map = (json_map_string_bool *)util_common_calloc_s(sizeof(json_map_string_bool));
-    if (hosts_map == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto error_out;
-    }
-    ret = fopen_network(&fp, &file_path, rootfs, "/etc/hosts");
-    if (ret != 0) {
-        goto error_out;
-    }
-    ret = get_content_and_hosts_map(fp, &content, hosts_map);
-    if (ret != 0) {
-        goto error_out;
-    }
-    ret = merge_hosts_content(host_spec, &content, hosts_map);
-    if (ret != 0) {
-        goto error_out;
-    }
-    ret = write_content_to_file(file_path, content);
-    if (ret != 0) {
-        goto error_out;
-    }
-
-error_out:
-    free(content);
-    free(file_path);
-    if (fp != NULL) {
-        fclose(fp);
-    }
-    free_json_map_string_bool(hosts_map);
-    return ret;
-}
-
-static int merge_dns_search(const host_config *host_spec, char **content, const char *token, char *saveptr)
-{
-    int ret = 0;
-    size_t i;
-    size_t content_len = strlen(*content);
-    char *tmp = NULL;
-    json_map_string_bool *dns_search_map = NULL;
-
-    dns_search_map = (json_map_string_bool *)util_common_calloc_s(sizeof(json_map_string_bool));
-    if (dns_search_map == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto error_out;
-    }
-    while (token != NULL) {
-        token = strtok_r(NULL, " ", &saveptr);
-        if (token != NULL) {
-            if (append_json_map_string_bool(dns_search_map, token, true)) {
-                ERROR("append data to dns search map failed");
-                ret = -1;
-                goto error_out;
-            }
-        }
-    }
-    for (i = 0; i < host_spec->dns_search_len; i++) {
-        if (!is_exist_in_map(host_spec->dns_search[i], dns_search_map)) {
-            if (strlen(*content) > 0) {
-                (*content)[strlen(*content) - 1] = ' ';
-            }
-            tmp = util_string_append(host_spec->dns_search[i], *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append(" ", *content);
-            free(*content);
-            *content = tmp;
-            if (append_json_map_string_bool(dns_search_map, host_spec->dns_search[i], true)) {
-                ERROR("append data to dns search map failed");
-                ret = -1;
-                goto error_out;
-            }
-        }
-    }
-    if (*content != NULL && strlen(*content) > content_len) {
-        (*content)[strlen(*content) - 1] = '\n';
-    }
-
-error_out:
-    free_json_map_string_bool(dns_search_map);
-    return ret;
-}
-
-static int merge_dns_options(const host_config *host_spec, char **content, const char *token, char *saveptr)
-{
-    int ret = 0;
-    size_t i;
-    size_t content_len = strlen(*content);
-    char *tmp = NULL;
-    json_map_string_bool *dns_options_map = NULL;
-
-    dns_options_map = (json_map_string_bool *)util_common_calloc_s(sizeof(json_map_string_bool));
-    if (dns_options_map == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto error_out;
-    }
-    while (token != NULL) {
-        token = strtok_r(NULL, " ", &saveptr);
-        if (token != NULL) {
-            if (append_json_map_string_bool(dns_options_map, token, true)) {
-                ERROR("append data to dns options map failed");
-                ret = -1;
-                goto error_out;
-            }
-        }
-    }
-    for (i = 0; i < host_spec->dns_options_len; i++) {
-        if (!is_exist_in_map(host_spec->dns_options[i], dns_options_map)) {
-            if (strlen(*content) > 0) {
-                (*content)[strlen(*content) - 1] = ' ';
-            }
-            tmp = util_string_append(host_spec->dns_options[i], *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append(" ", *content);
-            free(*content);
-            *content = tmp;
-            if (append_json_map_string_bool(dns_options_map, host_spec->dns_options[i], true)) {
-                ERROR("append data to dns options map failed");
-                ret = -1;
-                goto error_out;
-            }
-        }
-    }
-    if (*content != NULL && strlen(*content) > content_len) {
-        (*content)[strlen(*content) - 1] = '\n';
-    }
-
-error_out:
-    free_json_map_string_bool(dns_options_map);
-    return ret;
-}
-
-static int merge_dns(const host_config *host_spec, char **content, json_map_string_bool *dns_map)
-{
-    size_t i;
-    char *tmp = NULL;
-
-    for (i = 0; i < host_spec->dns_len; i++) {
-        if (!is_exist_in_map(host_spec->dns[i], dns_map)) {
-            tmp = util_string_append("nameserver ", *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append(host_spec->dns[i], *content);
-            free(*content);
-            *content = tmp;
-            tmp = util_string_append("\n", *content);
-            free(*content);
-            *content = tmp;
-            if (append_json_map_string_bool(dns_map, host_spec->dns[i], true)) {
-                ERROR("append data to dns map failed");
-                return -1;
-            }
         }
     }
     return 0;
 }
 
-static int do_append_host_spec_search_to_content(const host_config *host_spec, json_map_string_bool *dns_search_map,
-                                                 char **content)
+static void check_host_aliases(char *line, json_map_string_bool *entries)
 {
-    char *tmp = NULL;
-    size_t i;
-
-    tmp = util_string_append("search ", *content);
-    free(*content);
-    *content = tmp;
-    for (i = 0; i < host_spec->dns_search_len; i++) {
-        if (is_exist_in_map(host_spec->dns_search[i], dns_search_map)) {
-            continue;
-        }
-        if (append_json_map_string_bool(dns_search_map, host_spec->dns_search[i], true)) {
-            ERROR("append data to dns search map failed");
-            return -1;
-        }
-        tmp = util_string_append(host_spec->dns_search[i], *content);
-        free(*content);
-        *content = tmp;
-        tmp = util_string_append(" ", *content);
-        free(*content);
-        *content = tmp;
-    }
-    tmp = util_string_append("\n", *content);
-    free(*content);
-    *content = tmp;
-
-    return 0;
-}
-
-static int do_append_host_spec_options_to_content(const host_config *host_spec, json_map_string_bool *dns_options_map,
-                                                  char **content)
-{
-    char *tmp = NULL;
-    size_t i;
-
-    tmp = util_string_append("options ", *content);
-    free(*content);
-    *content = tmp;
-    for (i = 0; i < host_spec->dns_options_len; i++) {
-        if (is_exist_in_map(host_spec->dns_options[i], dns_options_map)) {
-            continue;
-        }
-
-        if (append_json_map_string_bool(dns_options_map, host_spec->dns_options[i], true)) {
-            ERROR("append data to dns options map failed");
-            return -1;
-        }
-        tmp = util_string_append(host_spec->dns_options[i], *content);
-        free(*content);
-        *content = tmp;
-        tmp = util_string_append(" ", *content);
-        free(*content);
-        *content = tmp;
-    }
-    tmp = util_string_append("\n", *content);
-    free(*content);
-    *content = tmp;
-
-    return 0;
-}
-
-static int append_host_spec_options_to_content(const host_config *host_spec, char **content)
-{
-    int ret = 0;
-    json_map_string_bool *dns_options_map = NULL;
-
-    if (host_spec->dns_options_len == 0) {
-        return 0;
-    }
-
-    dns_options_map = (json_map_string_bool *)util_common_calloc_s(sizeof(json_map_string_bool));
-    if (dns_options_map == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto error_out;
-    }
-
-    ret = do_append_host_spec_options_to_content(host_spec, dns_options_map, content);
-    if (ret) {
-        goto error_out;
-    }
-
-error_out:
-    free_json_map_string_bool(dns_options_map);
-    return ret;
-}
-
-static int append_host_spec_search_to_content(const host_config *host_spec, char **content)
-{
-    int ret = 0;
-    json_map_string_bool *dns_search_map = NULL;
-
-    if (host_spec->dns_search_len == 0) {
-        return 0;
-    }
-
-    dns_search_map = (json_map_string_bool *)util_common_calloc_s(sizeof(json_map_string_bool));
-    if (dns_search_map == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto error_out;
-    }
-
-    ret = do_append_host_spec_search_to_content(host_spec, dns_search_map, content);
-    if (ret) {
-        goto error_out;
-    }
-
-error_out:
-    free_json_map_string_bool(dns_search_map);
-    return ret;
-}
-
-static int resolve_handle_content(const char *pline, const host_config *host_spec, char **content,
-                                  json_map_string_bool *dns_map, bool *search, bool *options)
-{
-    int ret = 0;
-    char *tmp = NULL;
-    char *token = NULL;
     char *saveptr = NULL;
-    char *tmp_str = NULL;
+    char *ip = NULL;
+    char *name = NULL;
 
-    if (pline[0] == '#') {
-        tmp = util_string_append(pline, *content);
-        free(*content);
-        *content = tmp;
+    line[strcspn(line, "#")] = '\0';
+    ip = strtok_r(line, NETWORK_FIELD_DELIMS, &saveptr);
+    if (ip == NULL) {
+        return;
+    }
+    while ((name = strtok_r(NULL, NETWORK_FIELD_DELIMS, &saveptr)) != NULL) {
+        char key[MAX_BUFFER_SIZE];
+        int nret = snprintf(key, sizeof(key), "%s %s", ip, name);
+
+        if (nret >= 0 && (size_t)nret < sizeof(key)) {
+            mark_present(entries, key);
+        }
+    }
+}
+
+static int prepare_hosts(const host_config *host_spec, struct network_file *file)
+{
+    int ret = -1;
+    size_t length = 0;
+    char *line = NULL;
+    ssize_t nread;
+    json_map_string_bool *entries = util_common_calloc_s(sizeof(json_map_string_bool));
+
+    if (entries == NULL || request_hosts(host_spec, entries) != 0) {
+        goto out;
+    }
+    while ((nread = getline(&line, &length, file->stream)) != -1) {
+        if (memchr(line, '\0', (size_t)nread) != NULL || append_network_content(file, line) != 0) {
+            goto out;
+        }
+        if (entries->len != 0) {
+            check_host_aliases(line, entries);
+        }
+    }
+    if (check_network_read(file->stream, file->path) != 0) {
+        goto out;
+    }
+    ret = append_missing_lines(file, entries, "");
+out:
+    if (ret != 0) {
+        isulad_try_set_error_message("Failed to prepare %s", file->path);
+    }
+    free(line);
+    free_json_map_string_bool(entries);
+    return ret;
+}
+
+struct dns_list {
+    const char *directive;
+    json_map_string_bool *entries;
+    size_t insert_at;
+    bool separate_comment;
+};
+
+static json_map_string_bool *request_dns_entries(char **values, size_t len)
+{
+    size_t i;
+    json_map_string_bool *entries = util_common_calloc_s(sizeof(json_map_string_bool));
+
+    if (entries == NULL) {
+        return NULL;
+    }
+    for (i = 0; i < len; i++) {
+        if (request_entry(entries, values[i]) != 0) {
+            free_json_map_string_bool(entries);
+            return NULL;
+        }
+    }
+    return entries;
+}
+
+// Only the last search/domain directive takes effect. Options can span multiple lines.
+static void check_dns_line(char *line, size_t offset, json_map_string_bool *dns,
+                           struct dns_list *search, struct dns_list *options)
+{
+    char *saveptr = NULL;
+    char *token = NULL;
+    struct dns_list *list = NULL;
+    size_t end = strcspn(line, "#;");
+    char *comment = line + end;
+    bool has_comment = *comment != '\0';
+    bool last_matched = false;
+
+    while (end > 0 && strchr(NETWORK_FIELD_DELIMS, line[end - 1]) != NULL) {
+        end--;
+    }
+    // glibc ignores indented or empty directives, but "search #..." still overrides a previous search.
+    token = strtok_r(line, " \t", &saveptr);
+    if (token == NULL || token != line || (*comment == '\0' && end <= strlen(token))) {
+        return;
+    }
+    if (strcmp(token, "nameserver") == 0) {
+        // An adjacent '#' or ';' is part of the address token.
+        token = strtok_r(NULL, " \t\n", &saveptr);
+        if (token != NULL) {
+            mark_present(dns, token);
+        }
+        return;
+    }
+    if (strcmp(token, "search") == 0 || strcmp(token, "domain") == 0) {
+        size_t i;
+        for (i = 0; i < search->entries->len; i++) {
+            search->entries->values[i] = false;
+        }
+        if (strcmp(token, "domain") == 0) {
+            search->insert_at = 0;
+            search->separate_comment = false;
+            return;
+        }
+        list = search;
+    } else if (strcmp(token, "options") == 0) {
+        list = options;
+    } else {
+        return;
+    }
+    list->insert_at = offset + end;
+    *comment = '\0';
+    while ((token = strtok_r(NULL, NETWORK_FIELD_DELIMS, &saveptr)) != NULL) {
+        last_matched = mark_present(list->entries, token);
+    }
+    // A requested domain touching a comment needs a separator even if no domains need appending.
+    list->separate_comment = list == search && last_matched && has_comment && line + end == comment;
+}
+
+static int append_dns_suffix(struct network_file *file, const char *suffix)
+{
+    if (suffix == NULL) {
+        return ensure_network_newline(file);
+    }
+    if ((suffix[0] == '#' || suffix[0] == ';') && append_network_content(file, " ") != 0) {
+        return -1;
+    }
+    // Only a CR directly after the new field would become part of its value.
+    if (suffix[0] == '\r' && suffix[1] == '\n') {
+        suffix++;
+    }
+    if (append_network_content(file, suffix) != 0) {
+        return -1;
+    }
+    return strchr(suffix, '\n') == NULL ? ensure_network_newline(file) : 0;
+}
+
+static int merge_dns_list(struct network_file *file, const struct dns_list *list)
+{
+    size_t i;
+    int ret = -1;
+    char *suffix = NULL;
+    Buffer *content = file->content;
+
+    for (i = 0; i < list->entries->len && list->entries->values[i]; i++) {
+    }
+    if (i == list->entries->len && !list->separate_comment) {
         return 0;
     }
-    tmp_str = util_strdup_s(pline);
-    if (tmp_str == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto cleanup;
-    }
-    util_trim_newline(tmp_str);
-    tmp_str = util_trim_space(tmp_str);
-    if (strcmp("", tmp_str) == 0) {
-        goto cleanup;
-    }
-    token = strtok_r(tmp_str, " ", &saveptr);
-    if (token == NULL) {
-        ret = -1;
-        goto cleanup;
-    }
-    if (strcmp(token, "search") == 0) {
-        *search = true;
-        tmp = util_string_append(pline, *content);
-        if (tmp == NULL) {
-            ERROR("Out of memory");
-            ret = -1;
-            goto cleanup;
+    if (list->insert_at != 0) {
+        suffix = strdup(content->contents + list->insert_at);
+        if (suffix == NULL) {
+            return -1;
         }
-        free(*content);
-        *content = tmp;
-        ret = merge_dns_search(host_spec, content, token, saveptr);
-    } else if (strcmp(token, "options") == 0) {
-        *options = true;
-        tmp = util_string_append(pline, *content);
-        if (tmp == NULL) {
-            ERROR("Out of memory");
-            ret = -1;
-            goto cleanup;
+        content->contents[list->insert_at] = '\0';
+        content->bytes_used = list->insert_at;
+    } else if (ensure_network_newline(file) != 0 || append_network_content(file, list->directive) != 0) {
+        return -1;
+    }
+    for (; i < list->entries->len; i++) {
+        if (list->entries->values[i]) {
+            continue;
         }
-        free(*content);
-        *content = tmp;
-        ret = merge_dns_options(host_spec, content, token, saveptr);
-    } else if (strcmp(token, "nameserver") == 0) {
-        tmp = util_string_append(pline, *content);
-        free(*content);
-        *content = tmp;
-        token = strtok_r(NULL, " ", &saveptr);
-        if (token == NULL) {
-            ret = -1;
-            goto cleanup;
-        }
-        if (append_json_map_string_bool(dns_map, token, true)) {
-            ERROR("append data to dns map failed");
-            ret = -1;
-            goto cleanup;
+        if (append_network_content(file, " ") != 0 || append_network_content(file, list->entries->keys[i]) != 0) {
+            goto out;
         }
     }
-cleanup:
-    free(tmp_str);
+    ret = append_dns_suffix(file, suffix);
+    if (ret == 0) {
+        file->modified = true;
+    }
+out:
+    free(suffix);
     return ret;
 }
 
-static int merge_resolv(const host_config *host_spec, const char *rootfs, const char *resolv_conf_path)
+static int prepare_resolv(const host_config *host_spec, struct network_file *file)
 {
-    int ret = 0;
+    int ret = -1;
     size_t length = 0;
-    bool handle_search = false;
-    bool handle_options = false;
-    char *pline = NULL;
-    char *content = NULL;
-    char *file_path = NULL;
-    FILE *fp = NULL;
-    json_map_string_bool *dns_map = NULL;
+    char *line = NULL;
+    ssize_t nread;
+    json_map_string_bool *dns = request_dns_entries(host_spec->dns, host_spec->dns_len);
+    struct dns_list search = { .directive = "search" };
+    struct dns_list options = { .directive = "options" };
 
-    dns_map = (json_map_string_bool *)util_common_calloc_s(sizeof(json_map_string_bool));
-    if (dns_map == NULL) {
-        ERROR("Out of memory");
-        ret = -1;
-        goto error_out;
+    if (dns == NULL) {
+        goto out;
     }
-    ret = fopen_network(&fp, &file_path, rootfs, resolv_conf_path);
+    search.entries = request_dns_entries(host_spec->dns_search, host_spec->dns_search_len);
+    if (search.entries == NULL) {
+        goto out;
+    }
+    options.entries = request_dns_entries(host_spec->dns_options, host_spec->dns_options_len);
+    if (options.entries == NULL) {
+        goto out;
+    }
+    while ((nread = getline(&line, &length, file->stream)) != -1) {
+        size_t offset = buffer_strlen(file->content);
+
+        if (memchr(line, '\0', (size_t)nread) != NULL || append_network_content(file, line) != 0) {
+            goto out;
+        }
+        check_dns_line(line, offset, dns, &search, &options);
+    }
+    if (check_network_read(file->stream, file->path) != 0 || append_missing_lines(file, dns, "nameserver ") != 0) {
+        goto out;
+    }
+    // Apply the later insertion first so both offsets refer to the original input.
+    if (options.insert_at > search.insert_at) {
+        if (merge_dns_list(file, &options) != 0 || merge_dns_list(file, &search) != 0) {
+            goto out;
+        }
+    } else if (merge_dns_list(file, &search) != 0 || merge_dns_list(file, &options) != 0) {
+        goto out;
+    }
+    ret = 0;
+out:
     if (ret != 0) {
-        goto error_out;
+        isulad_try_set_error_message("Failed to prepare %s", file->path);
     }
-
-    while (getline(&pline, &length, fp) != -1) {
-        if (pline == NULL) {
-            ERROR("get resolv content failed");
-            ret = -1;
-            goto error_out;
-        }
-        char *tmp_content = util_strdup_s(content);
-        ret = resolve_handle_content(pline, host_spec, &tmp_content, dns_map, &handle_search, &handle_options);
-        if (ret != 0) {
-            WARN("Failed to handle resolv config %s, skip", pline);
-            free(tmp_content);
-        } else {
-            free(content);
-            content = tmp_content;
-        }
-    }
-
-    ret = merge_dns(host_spec, &content, dns_map);
-    if (ret) {
-        goto error_out;
-    }
-
-    // if we handle search aleady in resolve_handle_content, skip append_host_spec_search_to_content
-    if (!handle_search) {
-        if (append_host_spec_search_to_content(host_spec, &content) != 0) {
-            ret = -1;
-            goto error_out;
-        }
-    }
-
-    // if we handle options aleady in resolve_handle_content, skip append_host_spec_options_to_content
-    if (!handle_options) {
-        if (append_host_spec_options_to_content(host_spec, &content) != 0) {
-            ret = -1;
-            goto error_out;
-        }
-    }
-
-    ret = write_content_to_file(file_path, content);
-    if (ret) {
-        goto error_out;
-    }
-
-error_out:
-    free(pline);
-    free(file_path);
-    free(content);
-    if (fp != NULL) {
-        fclose(fp);
-    }
-    free_json_map_string_bool(dns_map);
+    free(line);
+    free_json_map_string_bool(dns);
+    free_json_map_string_bool(search.entries);
+    free_json_map_string_bool(options.entries);
     return ret;
 }
 
-static int chown_network(const char *user_remap, const char *rootfs, const char *filename)
+struct network_owner {
+    unsigned int uid;
+    unsigned int gid;
+};
+
+static int update_network_file(struct network_file *file, const struct network_owner *owner)
 {
-    int ret = 0;
-    char *file_path = NULL;
-    unsigned int host_uid = 0;
-    unsigned int host_gid = 0;
+    int fd = file->stream != NULL ? fileno(file->stream) : file->fd;
+
+    if (file->modified && write_content_to_fd(fd, file->path, file->content->contents) != 0) {
+        return -1;
+    }
+    if (owner != NULL && fchown(fd, owner->uid, owner->gid) != 0) {
+        SYSERROR("Failed to chown network file '%s' to %u:%u.", file->path, owner->uid, owner->gid);
+        isulad_set_error_message("Failed to chown network file '%s' to %u:%u.", file->path, owner->uid, owner->gid);
+        return -1;
+    }
+    return 0;
+}
+
+// A preparation or update failure leaves the remaining files untouched. Always release their descriptors.
+static int finish_network_file(struct network_file *file, const struct network_owner *owner, int ret)
+{
+    int close_ret = 0;
+
+    if (ret == 0 && (file->stream != NULL || file->fd >= 0)) {
+        ret = update_network_file(file, owner);
+    }
+    buffer_free(file->content);
+    if (file->stream != NULL) {
+        close_ret = fclose(file->stream);
+    } else if (file->fd >= 0) {
+        close_ret = close(file->fd);
+    }
+    if (close_ret != 0 && ret == 0) {
+        return report_network_close_error(file->path);
+    }
+    return ret;
+}
+
+static bool same_network_file(const struct network_file *a, const struct network_file *b)
+{
+    return (a->fd >= 0 || a->stream != NULL) && (b->fd >= 0 || b->stream != NULL) &&
+           a->info.st_dev == b->info.st_dev && a->info.st_ino == b->info.st_ino;
+}
+
+static int finish_network_files(struct network_file *name, struct network_file *hosts, struct network_file *resolv,
+                                const char *remap, int ret)
+{
+    struct network_owner owner = { 0 };
+    const struct network_owner *target = remap == NULL ? NULL : &owner;
     unsigned int size = 0;
 
-    if (user_remap == NULL) {
-        return 0;
-    }
-    ret = util_parse_user_remap(user_remap, &host_uid, &host_gid, &size);
-    if (ret) {
-        ERROR("Failed to parse user remap:'%s'", user_remap);
+    // Separate prepared contents cannot be written back to the same inode.
+    if (ret == 0 && (same_network_file(hosts, resolv) || same_network_file(name, hosts) ||
+                     same_network_file(name, resolv))) {
+        isulad_set_error_message("Network files %s, %s and %s must refer to distinct files",
+                                 name->path, hosts->path, resolv->path);
         ret = -1;
-        goto out;
     }
-    if (util_realpath_in_scope(rootfs, filename, &file_path) < 0) {
-        SYSERROR("Failed to get real path '%s' under rootfs '%s'", filename, rootfs);
-        isulad_set_error_message("Failed to get real path '%s' under rootfs '%s'", filename, rootfs);
+    if (ret == 0 && remap != NULL && util_parse_user_remap(remap, &owner.uid, &owner.gid, &size) != 0) {
+        isulad_set_error_message("Failed to parse user remap for network files");
         ret = -1;
-        goto out;
     }
-    if (chown(file_path, host_uid, host_gid) != 0) {
-        SYSERROR("Failed to chown network file '%s' to %u:%u.", filename, host_uid, host_gid);
-        isulad_set_error_message("Failed to chown network file '%s' to %u:%u.", filename, host_uid, host_gid);
-        ret = -1;
-        goto out;
-    }
-
-out:
-    free(file_path);
-    return ret;
+    ret = finish_network_file(name, target, ret);
+    ret = finish_network_file(hosts, target, ret);
+    return finish_network_file(resolv, target, ret);
 }
 
 static int merge_network_for_universal_container(const host_config *host_spec, const char *runtime_root, const char *id)
@@ -718,8 +717,12 @@ static int merge_network_for_universal_container(const host_config *host_spec, c
     int ret = 0;
     int nret = 0;
     char root_path[PATH_MAX] = { 0x00 };
+    struct network_file name = { .path = "/hostname", .fd = -1 };
+    struct network_file hosts = { .path = "/hosts", .fd = -1 };
+    struct network_file resolv = { .path = "/resolv.conf", .fd = -1 };
+    char *userns_remap = NULL;
 #ifdef ENABLE_USERNS_REMAP
-    char *userns_remap = conf_get_isulad_userns_remap();
+    userns_remap = conf_get_isulad_userns_remap();
 #endif
 
     if (runtime_root == NULL || id == NULL) {
@@ -736,37 +739,28 @@ static int merge_network_for_universal_container(const host_config *host_spec, c
     }
 
 #ifdef ENABLE_USERNS_REMAP
-    ret = chown_network(userns_remap, root_path, "/hostname");
-    if (ret) {
-        ret = -1;
-        goto out;
-    }
-
-    ret = chown_network(userns_remap, root_path, "/hosts");
-    if (ret) {
-        ret = -1;
-        goto out;
-    }
-#endif
-
-    ret = merge_resolv(host_spec, root_path, "/resolv.conf");
-    if (ret) {
-        ret = -1;
-        goto out;
-    }
-
-#ifdef ENABLE_USERNS_REMAP
-    ret = chown_network(userns_remap, root_path, "/resolv.conf");
-    if (ret) {
-        ret = -1;
-        goto out;
+    if (userns_remap != NULL) {
+        name.fd = open_under_rootfs_nofollow(root_path, name.path, O_RDONLY, 0, &name.info, NULL);
+        if (name.fd < 0) {
+            ret = -1;
+            goto out;
+        }
+        hosts.fd = open_under_rootfs_nofollow(root_path, hosts.path, O_RDONLY, 0, &hosts.info, NULL);
+        if (hosts.fd < 0) {
+            ret = -1;
+            goto out;
+        }
     }
 #endif
+
+    ret = fopen_network(&resolv, root_path);
+    if (ret == 0) {
+        ret = prepare_resolv(host_spec, &resolv);
+    }
 
 out:
-#ifdef ENABLE_USERNS_REMAP
+    ret = finish_network_files(&name, &hosts, &resolv, userns_remap, ret);
     free(userns_remap);
-#endif
     return ret;
 }
 
@@ -790,8 +784,12 @@ static int check_readonly_fs_for_etc(const char *rootfs, bool *ro)
 // make sure network file saved if rootfs migrate to another host
 static int merge_network_for_syscontainer(const host_config *host_spec, const char *rootfs, const char *hostname)
 {
-    int ret = 0;
+    int ret = -1;
     bool ro = false;
+    struct network_file name = { .path = "/etc/hostname", .fd = -1 };
+    struct network_file hosts = { .path = "/etc/hosts", .fd = -1 };
+    struct network_file resolv = { .path = "/etc/resolv.conf", .fd = -1 };
+    const char *remap = host_spec->user_remap;
 
     if (check_readonly_fs_for_etc(rootfs, &ro) != 0) {
         ERROR("Failed to check network path");
@@ -803,31 +801,19 @@ static int merge_network_for_syscontainer(const host_config *host_spec, const ch
         return 0;
     }
 
-    ret = write_hostname_to_file(rootfs, hostname);
-    if (ret) {
-        return -1;
+    // Keep the validated files open. O_CREAT may leave empty files, but no existing content
+    // or owner is changed until all three inputs have been read and merged successfully.
+    if (prepare_hostname(&name, rootfs, hostname, remap != NULL) != 0 ||
+        fopen_network(&hosts, rootfs) != 0 || fopen_network(&resolv, rootfs) != 0) {
+        goto out;
     }
-    ret = chown_network(host_spec->user_remap, rootfs, "/etc/hostname");
-    if (ret) {
-        return -1;
+    if (prepare_hosts(host_spec, &hosts) != 0 || prepare_resolv(host_spec, &resolv) != 0) {
+        goto out;
     }
-    ret = merge_hosts(host_spec, rootfs);
-    if (ret) {
-        return -1;
-    }
-    ret = chown_network(host_spec->user_remap, rootfs, "/etc/hosts");
-    if (ret) {
-        return -1;
-    }
-    ret = merge_resolv(host_spec, rootfs, "/etc/resolv.conf");
-    if (ret) {
-        return -1;
-    }
-    ret = chown_network(host_spec->user_remap, rootfs, "/etc/resolv.conf");
-    if (ret) {
-        return -1;
-    }
-    return 0;
+    ret = 0;
+
+out:
+    return finish_network_files(&name, &hosts, &resolv, remap, ret);
 }
 
 int merge_network(const host_config *host_spec, const char *rootfs, const char *runtime_root, const char *id,
