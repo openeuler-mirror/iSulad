@@ -110,7 +110,8 @@ struct anno_parse_handler {
 
 static void handle_log_config_key_file(shim_client_process_state *p, char *value)
 {
-    p->log_path = value;
+    // The shim treats every non-NULL log path as a file to open.
+    p->log_path = (value != NULL && strcmp(value, "none") == 0) ? NULL : value;
 }
 
 static void handle_log_config_rotate(shim_client_process_state *p, char *value)
