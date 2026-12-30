@@ -210,6 +210,18 @@ ssize_t WsWriteStderrToClient(void *context, const void *data, size_t len)
     return WsWriteToClient(context, data, len, STDERRCHANNEL);
 }
 
+// Queue a single notice on the error channel (channel 3 of the CRI v4
+// websocket protocol) so the client can tell a truncated stdin apart from a
+// normally terminated one. Best effort: a closed or overloaded session simply
+// drops the notice.
+void WsWriteErrorToClient(SessionData *session, const char *msg)
+{
+    if (session == nullptr || msg == nullptr) {
+        return;
+    }
+    DoWriteToClient(session, msg, strlen(msg), WebsocketChannel::ERRORCHANNEL);
+}
+
 ssize_t WsDoNotWriteStdoutToClient(void *context, const void *data, size_t len)
 {
     if (context == nullptr) {
