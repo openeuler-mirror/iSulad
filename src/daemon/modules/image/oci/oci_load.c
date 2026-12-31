@@ -187,6 +187,11 @@ static void oci_load_free_image(load_image_t *im)
         return;
     }
 
+    if (im->config_fd >= 0) {
+        close(im->config_fd);
+        im->config_fd = -1;
+    }
+
     if (im->config_fpath != NULL) {
         free(im->config_fpath);
         im->config_fpath = NULL;
@@ -674,7 +679,7 @@ static int check_time_valid(oci_image_spec *conf)
     return 0;
 }
 
-static int oci_load_create_image(load_image_t *desc, const char *dst_tag)
+static int oci_load_create_image(load_image_t *desc, const char *dst_tag, bool *created)
 {
     int ret = 0;
     size_t i = 0;
@@ -682,29 +687,14 @@ static int oci_load_create_image(load_image_t *desc, const char *dst_tag)
     struct storage_img_create_options opts = { 0 };
     char *top_layer_id = NULL;
     char *pre_top_layer = NULL;
-    oci_image_spec *conf = NULL;
-    types_timestamp_t timestamp = { 0 };
 
-    if (desc == NULL || desc->im_id == NULL) {
+    if (desc == NULL || desc->im_id == NULL || created == NULL) {
         ERROR("Invalid NULL pointer");
         return -1;
     }
 
-    conf = load_image_config(desc->config_fpath);
-    if (conf == NULL || conf->created == NULL) {
-        ERROR("Get image created time failed");
-        ret = -1;
-        goto out;
-    }
-
-    ret = check_time_valid(conf);
-    if (ret != 0) {
-        goto out;
-    }
-
-    timestamp = util_to_timestamp_from_str(conf->created);
     top_layer_index = desc->layers_len - 1;
-    opts.create_time = &timestamp;
+    opts.create_time = &desc->create_time;
     opts.digest = desc->manifest_digest;
     top_layer_id = oci_image_id_from_digest(desc->layers[top_layer_index]->chain_id);
     if (top_layer_id == NULL) {
@@ -713,7 +703,9 @@ static int oci_load_create_image(load_image_t *desc, const char *dst_tag)
         goto out;
     }
 
-    if (storage_img_create(desc->im_id, top_layer_id, NULL, &opts) != 0) {
+    // Only an image created by this load can be deleted during rollback.
+    *created = storage_img_create(desc->im_id, top_layer_id, NULL, &opts) == 0;
+    if (!*created) {
         pre_top_layer = storage_get_img_top_layer(desc->im_id);
         if (pre_top_layer == NULL) {
             ERROR("create image %s failed", desc->im_id);
@@ -746,7 +738,6 @@ static int oci_load_create_image(load_image_t *desc, const char *dst_tag)
     }
 
 out:
-    free_oci_image_spec(conf);
     free(pre_top_layer);
     return ret;
 }
@@ -780,32 +771,28 @@ out:
     return ret;
 }
 
-static int oci_load_set_config(load_image_t *desc)
+static char *read_verified_config(const load_image_t *desc)
 {
-    int ret = 0;
-    char *config_str = NULL;
+    __isula_auto_free char *config = util_read_text_file(desc->config_fpath);
+    __isula_auto_free char *digest = NULL;
 
-    if (desc == NULL) {
-        ERROR("Invalid NULL pointer");
-        return -1;
+    if (config == NULL) {
+        ERROR("Failed to read config for image %s", desc->im_id);
+        return NULL;
     }
 
-    config_str = util_read_text_file(desc->config_fpath);
-    if (config_str == NULL) {
-        ERROR("read file %s content failed", desc->config_fpath);
-        ret = -1;
-        goto out;
+    digest = sha256_full_digest_str(config);
+    if (digest == NULL) {
+        ERROR("Failed to calculate config digest for image %s", desc->im_id);
+        return NULL;
+    }
+    if (strcmp(digest, desc->im_digest) != 0) {
+        ERROR("Config content of image %s no longer matches its digest", desc->im_id);
+        isulad_try_set_error_message("Config digest mismatch for image %s", desc->im_id);
+        return NULL;
     }
 
-    if (storage_img_set_big_data(desc->im_id, desc->im_digest, config_str) != 0) {
-        ERROR("set big data failed");
-        ret = -1;
-    }
-
-out:
-    free(config_str);
-    config_str = NULL;
-    return ret;
+    return isula_transfer_ptr(config);
 }
 
 static int oci_load_set_loaded_time(char *image_id)
@@ -832,9 +819,17 @@ static int oci_load_register_image(load_image_t *desc, const char *dst_tag, cons
 {
     int ret = 0;
     bool image_created = false;
+    __isula_auto_free char *config = NULL;
 
     if (desc == NULL || desc->im_id == NULL) {
         ERROR("Invalid NULL pointer");
+        return -1;
+    }
+
+    // Check before registering layers or tagging images, then store these exact bytes.
+    config = read_verified_config(desc);
+    if (config == NULL) {
+        isulad_try_set_error_message("Failed to verify config for image %s", desc->im_id);
         return -1;
     }
 
@@ -844,14 +839,13 @@ static int oci_load_register_image(load_image_t *desc, const char *dst_tag, cons
         goto out;
     }
 
-    if (oci_load_create_image(desc, dst_tag) != 0) {
+    if (oci_load_create_image(desc, dst_tag, &image_created) != 0) {
         ERROR("create image failed");
         ret = -1;
         goto out;
     }
-    image_created = true;
 
-    if (oci_load_set_config(desc) != 0) {
+    if (storage_img_set_big_data(desc->im_id, desc->im_digest, config) != 0) {
         ERROR("set image config failed");
         ret = -1;
         goto out;
@@ -914,6 +908,14 @@ static int oci_load_set_layers_info(load_image_t *im, const image_manifest_items
         ret = -1;
         goto out;
     }
+
+    // Save the creation time from the same config used for layer metadata.
+    if (conf->created == NULL || check_time_valid(conf) != 0) {
+        ERROR("Invalid creation time for image %s", im->im_id);
+        ret = -1;
+        goto out;
+    }
+    im->create_time = util_to_timestamp_from_str(conf->created);
 
     if (conf->rootfs->diff_ids_len != im->layers_len) {
         ERROR("Invalid manifest, layers length mismatch: expected %zu, got %zu", im->layers_len,
@@ -1011,6 +1013,10 @@ static load_image_t *oci_load_process_manifest(const image_manifest_items_elemen
     char cleanpath[PATH_MAX] = { 0 };
     char *image_digest = NULL;
     char *image_id = NULL;
+    int config_fd = -1;
+    int nret = 0;
+    char config_fdpath[PATH_MAX] = { 0 };
+    struct stat config_st;
     load_image_t *im = NULL;
 
     im = util_common_calloc_s(sizeof(load_image_t));
@@ -1019,6 +1025,7 @@ static load_image_t *oci_load_process_manifest(const image_manifest_items_elemen
         ERROR("Out of memory");
         goto out;
     }
+    im->config_fd = -1;
 
     config_fpath = util_path_join(dstdir, manifest->config);
     if (config_fpath == NULL) {
@@ -1039,7 +1046,24 @@ static load_image_t *oci_load_process_manifest(const image_manifest_items_elemen
         goto out;
     }
 
-    image_digest = sha256_full_file_digest(cleanpath);
+    // pin the config through a single O_NOFOLLOW descriptor: the digest and
+    // every later read of the config (through config_fdpath) hit the same
+    // inode, so the file cannot be swapped by path between digesting and
+    // storage
+    config_fd = open(cleanpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (config_fd < 0 || fstat(config_fd, &config_st) != 0 || !S_ISREG(config_st.st_mode)) {
+        ret = -1;
+        ERROR("Failed to open image config file %s safely", manifest->config);
+        goto out;
+    }
+    nret = snprintf(config_fdpath, sizeof(config_fdpath), "/proc/self/fd/%d", config_fd);
+    if (nret < 0 || (size_t)nret >= sizeof(config_fdpath)) {
+        ret = -1;
+        ERROR("Failed to build fd path of image config %s", manifest->config);
+        goto out;
+    }
+
+    image_digest = sha256_full_file_digest(config_fdpath);
     if (image_digest == NULL) {
         ret = -1;
         ERROR("Calc image config file %s digest err", manifest->config);
@@ -1056,7 +1080,9 @@ static load_image_t *oci_load_process_manifest(const image_manifest_items_elemen
 
     im->im_id = util_strdup_s(image_id);
     im->im_digest = util_strdup_s(image_digest);
-    im->config_fpath = util_strdup_s(cleanpath);
+    im->config_fpath = util_strdup_s(config_fdpath);
+    im->config_fd = config_fd;
+    config_fd = -1;
     im->repo_tags_len = manifest->repo_tags_len;
     im->repo_tags = manifest->repo_tags_len == 0 ? NULL : str_array_copy(manifest->repo_tags, manifest->repo_tags_len);
 
@@ -1067,6 +1093,10 @@ static load_image_t *oci_load_process_manifest(const image_manifest_items_elemen
     }
 
 out:
+    if (config_fd >= 0) {
+        close(config_fd);
+        config_fd = -1;
+    }
     free(config_fpath);
     free(image_digest);
     if (ret != 0) {
@@ -1412,6 +1442,10 @@ int oci_do_load(const im_load_request *request)
     size_t manifest_len = 0;
     load_image_t *im = NULL;
     char *digest = NULL;
+    int manifest_fd = -1;
+    int manifest_nret = 0;
+    char manifest_fdpath[PATH_MAX] = { 0 };
+    struct stat manifest_st;
     char *workdir = NULL;
     char *dstdir = NULL;
     char *err = NULL;
@@ -1478,7 +1512,24 @@ int oci_do_load(const im_load_request *request)
         goto out;
     }
 
-    manifest = load_manifest(manifest_fpath, &manifest_len);
+    // pin manifest.json the same way as the config files: parse and digest
+    // through one descriptor so the parsed content and the recorded digest
+    // cannot come from two different files
+    manifest_fd = open(manifest_fpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (manifest_fd < 0 || fstat(manifest_fd, &manifest_st) != 0 || !S_ISREG(manifest_st.st_mode)) {
+        ERROR("Failed to open manifest.json file safely: %s", manifest_fpath);
+        isulad_try_set_error_message("Failed to open manifest.json file safely");
+        ret = -1;
+        goto out;
+    }
+    manifest_nret = snprintf(manifest_fdpath, sizeof(manifest_fdpath), "/proc/self/fd/%d", manifest_fd);
+    if (manifest_nret < 0 || (size_t)manifest_nret >= sizeof(manifest_fdpath)) {
+        ERROR("Failed to build fd path of manifest.json");
+        ret = -1;
+        goto out;
+    }
+
+    manifest = load_manifest(manifest_fdpath, &manifest_len);
     if (manifest == NULL) {
         ERROR("Failed to load manifest.json file from path:%s", manifest_fpath);
         isulad_try_set_error_message("Failed to load manifest.json file from path:%s", manifest_fpath);
@@ -1493,7 +1544,7 @@ int oci_do_load(const im_load_request *request)
         goto out;
     }
 
-    digest = sha256_full_file_digest(manifest_fpath);
+    digest = sha256_full_file_digest(manifest_fdpath);
     if (digest == NULL) {
         ret = -1;
         ERROR("calculate digest failed for manifest file %s", manifest_fpath);
@@ -1530,6 +1581,10 @@ int oci_do_load(const im_load_request *request)
 out:
     if (ret != 0) {
         isulad_set_error_message("Load image %s failed: %s", request->file, g_isulad_errmsg);
+    }
+    if (manifest_fd >= 0) {
+        close(manifest_fd);
+        manifest_fd = -1;
     }
     free(manifest_fpath);
     free(digest);

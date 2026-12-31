@@ -32,6 +32,7 @@ set_property(SOURCE ${OCI}/oci_load.c APPEND PROPERTY COMPILE_DEFINITIONS
     oci_get_isulad_tmpdir=LoadTmpDir
     makesure_isulad_tmpdir_perm_right=CheckLoadDir
     archive_unpack=UnpackLayers
+    sha256_full_digest_str=LoadConfigDigest
     util_smart_calloc_s=LoadSmartCalloc
     util_write_nointr_in_total=LoadSnapshotWrite
 )
