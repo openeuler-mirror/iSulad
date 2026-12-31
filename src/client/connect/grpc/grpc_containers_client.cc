@@ -2043,10 +2043,17 @@ public:
 
         while (!stopRequested()) {
             ssize_t have_read_len = m_reader->read(m_reader->context, buf, len);
+            if (have_read_len < 0) {
+                // The archive reader reports the transfer error on close.
+                break;
+            }
             CopyToContainerRequest request;
             request.set_data((const void *)buf, static_cast<size_t>(have_read_len));
             if (!m_stream->Write(request)) {
                 DEBUG("Server may be exited, stop send data");
+                break;
+            }
+            if (have_read_len == 0) {
                 break;
             }
         }

@@ -320,6 +320,29 @@ test_cp_symlink_from_container()
     return ${ret}
 }
 
+test_cp_numeric_ownership()
+{
+    local container=$1
+    local src="$cpfiles/ownership-src"
+    local dst="$cpfiles/ownership-dst"
+
+    # The same account name has different numeric IDs in the two roots.
+    mkdir -p "$src/etc" "$dst" || return 1
+    echo 'root:x:12345:23456::/:/bin/sh' > "$src/etc/passwd" || return 1
+    echo 'root:x:23456:' > "$src/etc/group" || return 1
+    # Exercise multiple pipe transfers and a partial final block in both directions.
+    head -c 1048577 /dev/urandom > "$src/data" || return 1
+    chown 12345:23456 "$src/data" || return 1
+
+    isula cp "$src/data" "$container:$cpfiles/owned" || return 1
+    isula cp "$container:$cpfiles/owned" "$dst/data" || return 1
+    if [[ $(stat -c '%u:%g' "$dst/data") != 12345:23456 ]]; then
+        msg_err "Archive copy changed the numeric owner or group"
+        return 1
+    fi
+    cmp "$src/data" "$dst/data"
+}
+
 test_cp_invalid()
 {
     local ret=0
@@ -382,6 +405,7 @@ function cp_test_t()
     test_cp_dir_to_container $containername || ((ret++))
     test_cp_symlink_to_container $containername || ((ret++))
     test_cp_symlink_from_container $containername || ((ret++))
+    test_cp_numeric_ownership "$containername" || ((ret++))
     test_cp_invalid || ((ret++))
 
     isula rm -f $containername
